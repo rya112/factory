@@ -1,0 +1,64 @@
+# Factory: docker compose up
+# Requires a .env file (copy .env.example and fill in the values; see README).
+
+x-app: &app
+  build: .
+  image: factory:local
+  env_file: .env
+  environment:
+    DATABASE_URL: postgres://factory:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/factory
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  restart: unless-stopped
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: factory
+      POSTGRES_DB: factory
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes: [db-data:/var/lib/postgresql]
+    networks: [backend]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U factory -d factory]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    <<: *app
+    command: [node, server/src/db/migrate-cli.ts]
+    volumes: [backups:/backups]
+    networks: [backend]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: "no"
+    healthcheck: { disable: true }
+
+  app:
+    <<: *app
+    ports: ["127.0.0.1:${FACTORY_PORT:-8080}:8080"]
+    networks: [backend, egress]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  worker:
+    <<: *app
+    command: [node, server/src/worker.ts]
+    networks: [backend, egress]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck: { disable: true }
+
+networks:
+  backend: { internal: true }
+  egress: {}
+
+volumes:
+  db-data: {}
+  backups: {}

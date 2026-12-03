@@ -1,0 +1,9 @@
+**/node_modules
+**/dist
+.git
+.github
+.env*
+docs
+spikes
+**/*.md
+server/test

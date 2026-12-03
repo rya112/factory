@@ -1,0 +1,28 @@
+{
+  "name": "factory",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Claude-based software development lifecycle manager",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "typecheck": "npm run typecheck --workspaces",
+    "test": "npm test --workspace server",
+    "build": "npm run build --workspace web",
+    "migrate": "npm run migrate --workspace server",
+    "start": "npm start --workspace server",
+    "worker": "npm run worker --workspace server"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10"
+  }
+}
