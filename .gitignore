@@ -32,3 +32,6 @@ Thumbs.db
 
 # Local-only project docs (spec, plans, research): not published
 docs/
+
+# Spike exploration scripts and local notes
+spikes/**/scratch/
