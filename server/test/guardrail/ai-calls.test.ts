@@ -11,14 +11,14 @@ const REPO = fileURLToPath(new URL('../../../', import.meta.url));
 const SCANNED_ROOTS = ['server/src', 'web/src'];
 const ALLOWED_DIR = `server${sep}src${sep}agent${sep}`;
 
-const FORBIDDEN: { name: string; re: RegExp }[] = [
-  { name: 'Anthropic SDK import', re: /(?:from\s+|import\s*\(\s*|require\s*\(\s*)['"]@anthropic-ai\/[^'"]+['"]/ },
-  { name: 'ANTHROPIC_API_KEY access', re: /ANTHROPIC_API_KEY/ },
-  { name: 'direct call to the Anthropic API', re: /api\.anthropic\.com/ },
+const FORBIDDEN: { name: string; test: (src: string) => boolean }[] = [
+  { name: 'Anthropic SDK import', test: (src) => /(?:from\s+|import\s*\(\s*|require\s*\(\s*)['"]@anthropic-ai\/[^'"]+['"]/.test(src) },
+  { name: 'ANTHROPIC_API_KEY access', test: (src) => src.includes('ANTHROPIC_API_KEY') },
+  { name: 'direct call to the Anthropic API', test: (src) => src.includes('api.anthropic.com') },
 ];
 
 export function violations(source: string): string[] {
-  return FORBIDDEN.filter((f) => f.re.test(source)).map((f) => f.name);
+  return FORBIDDEN.filter((f) => f.test(source)).map((f) => f.name);
 }
 
 function* files(dir: string): Generator<string> {

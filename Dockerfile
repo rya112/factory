@@ -25,6 +25,7 @@ RUN npm ci --omit=dev --workspace server --include-workspace-root=false --no-aud
 FROM ${NODE_IMAGE}
 # pg_dump must match the server major version (Postgres 18): client from the PGDG repository.
 RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
  && install -d /usr/share/postgresql-common/pgdg \
  && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc \

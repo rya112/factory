@@ -5,6 +5,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import fastifyRateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Config } from '../config/config.ts';
@@ -29,6 +30,9 @@ export interface BuiltApp {
   /** "METHOD url" of every registered route with config.public === true. */
   publicRoutes: () => string[];
 }
+
+/** Requests per minute per client address, for every route (routes may set a lower limit). */
+export const RATE_LIMIT_PER_MINUTE = 600;
 
 const ASSET = /^\/assets\/[A-Za-z0-9._-]+$/;
 
@@ -57,6 +61,8 @@ export async function buildApp(opts: BuildOptions): Promise<BuiltApp> {
 
   registerRequestGuard(app, { allowedHosts: config.allowedHosts, allowedOrigins: config.allowedOrigins });
   registerSecurityHeaders(app, hashes);
+  // After the guard: refused requests never consume the budget. In-memory store (single instance).
+  await app.register(fastifyRateLimit, { global: true, max: RATE_LIMIT_PER_MINUTE, timeWindow: '1 minute' });
   registerHealth(app, pool);
 
   // Unknown API paths are private like everything else (401 before 404).

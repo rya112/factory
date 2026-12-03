@@ -169,3 +169,30 @@ describe('RQ-7: logs', () => {
     assert.ok(REDACT_PATHS.includes('req.headers.cookie'));
   });
 });
+
+describe('rate limiting', () => {
+  test('/healthz answers 429 after its per-minute limit', async () => {
+    const { HEALTH_LIMIT_PER_MINUTE } = await import('../../src/http/routes/health.ts');
+    const { app: limited } = await buildApp({ config: { ...config, webDist: '/nonexistent' }, pool: fakePool, logger: false });
+    try {
+      const codes: number[] = [];
+      for (let i = 0; i < HEALTH_LIMIT_PER_MINUTE + 1; i++) {
+        codes.push((await limited.inject({ url: '/healthz', headers: { host: HOST } })).statusCode);
+      }
+      assert.equal(codes.filter((c) => c === 200).length, HEALTH_LIMIT_PER_MINUTE);
+      assert.equal(codes.at(-1), 429);
+    } finally {
+      await limited.close();
+    }
+  });
+
+  test('refused requests (wrong Host) do not consume the budget', async () => {
+    const { app: limited } = await buildApp({ config: { ...config, webDist: '/nonexistent' }, pool: fakePool, logger: false });
+    try {
+      for (let i = 0; i < 100; i++) await limited.inject({ url: '/healthz', headers: { host: 'evil.example' } });
+      assert.equal((await limited.inject({ url: '/healthz', headers: { host: HOST } })).statusCode, 200);
+    } finally {
+      await limited.close();
+    }
+  });
+});
