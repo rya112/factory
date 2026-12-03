@@ -1,7 +1,7 @@
 # Resultados do spike: permissões do Claude Agent SDK
 
 > SDK: `@anthropic-ai/claude-agent-sdk` **0.3.335** (versão exata, com lockfile) · Data: 03/12/2026
-> Ambientes: Windows 10 + Git Bash (desenvolvimento) · Linux em container sem rede (CI): ver seção 5
+> Ambientes: Windows 10 + Git Bash (desenvolvimento): 130 testes, 129 ok, 1 pulado · Linux, container `node:24-bookworm-slim` sem rede (CI): **130 testes, 130 ok**
 > Como rodar: [README.md](README.md)
 
 ## 1. Resumo
@@ -39,6 +39,7 @@ Os achados F-1 a F-7 viraram regra no perfil ou um teste "LIMITATION", que falha
 | **F-5** | Mesmo com F-4 corrigido, quando o `canUseTool` aprova um Bash, `bash -c "git push"`, `sh -c`, `eval` e alias do git (`git -c alias.p=push p`) **fazem push**. As regras de bloqueio só reconhecem o formato do comando. No modo `dontAsk`, as 9 variações testadas foram negadas. | **O `canUseTool` nunca aprova Bash.** Tasks autônomas usam `permissionMode: 'dontAsk'`. Defesa independente do SDK: o container não tem credencial de push e o push é feito pelo sistema (decisão 10). |
 | **F-6** | Com `settingSources: ['project']`, o **hook definido no repositório executa** e o `CLAUDE.md` do repositório vai para o modelo. Com `settingSources: []`, nada disso acontece, e o `.mcp.json` do repositório também não é carregado. | `settingSources: []` e `strictMcpConfig: true` são obrigatórios. A configuração do agente vem do Factory (branch padrão), nunca do worktree (RNF1). |
 | **F-7** | Um hook `PreToolUse` que responde **"allow" aprova** o comando, mesmo no modo `dontAsk`: um `touch` fora da allowlist rodou. Hook "allow" não passa por cima de regra de bloqueio nem reativa ferramenta ausente de `tools`. Hook "deny" prevalece sobre regra *allow*. | Hooks do gateway só podem **negar**, nunca permitir. |
+| **F-9** | O sandbox do SDK não roda em container sem privilégios (bubblewrap sem namespaces). Com `autoAllowBashIfSandboxed`, comandos fora da allowlist passam a ser aprovados, e a proteção fica toda por conta do sandbox. | Não usar o sandbox do SDK nem `autoAllowBashIfSandboxed`; isolamento pelo container (seção 5). |
 | **F-8** | Aprovação embutida: `ls` dentro do diretório de trabalho roda sem consultar ninguém, assim como `echo > ./arquivo` (coberto por `Edit(./**)`). Já `cat README.md`, mesmo dentro do diretório, e qualquer caminho fora dele chegam ao `canUseTool`. | Nenhum vazamento observado; só registrado. |
 
 ## 3. Ordem de avaliação observada (RQ-10)
@@ -70,11 +71,29 @@ Os detalhes estão em `src/permission-profiles.ts`.
 ### 4.1 Allowlist × `autoAllowBashIfSandboxed` (plano, seção 6.4)
 
 - **Allowlist por regra *allow*:** funciona. Os comandos permitidos rodam sem consultar o `canUseTool` (RQ-4).
-- **Sandbox do SDK:** no Windows, com o sandbox ligado e indisponível, a sessão **aborta** ("Sandbox required but unavailable"). Ela falha fechada, o que é o comportamento certo. No Linux, o resultado está na seção 5.
+- **Sandbox do SDK:** não serve para o Factory, pelos resultados da seção 5.
+  - No Windows, a sessão **aborta** ("Sandbox required but unavailable").
+  - No container Linux sem privilégios, o bubblewrap não consegue criar namespaces.
+  - Para funcionar, ele precisaria de privilégios que enfraquecem o próprio container.
+- **Decisão:** allowlist por regra *allow* + `dontAsk` + container descartável. `autoAllowBashIfSandboxed` **não** é usado.
 
 ## 5. Linux (container sem rede, CI)
 
-_Pendente: preenchido com o resultado do primeiro run do workflow `spike-sdk-permissions`._
+Primeiro run do workflow `spike-sdk-permissions` (PR #1). Imagem `node:24-bookworm-slim`, usuário `node`, `docker run --network none`.
+
+- **Testes de contrato: 130 de 130 ok.** O comportamento no Linux é igual ao do Windows, inclusive o teste do link simbólico (RQ-6), que no Windows é pulado: ler por um link que aponta para fora do worktree é negado.
+- **Sonda do sandbox do SDK** (`test/probe/sandbox-probe.ts`):
+
+| Variante | Comando da allowlist (`git status`) | Comando fora da allowlist | `git push` |
+|---|---|---|---|
+| Sem sandbox | executa | negado (`dontAsk`) | negado (regra) |
+| `sandbox.enabled` | **falha**: o bubblewrap não cria namespace sem privilégio | negado (`dontAsk`) | negado (regra) |
+| + `autoAllowBashIfSandboxed` | **falha** (bubblewrap) | **aprovado**; só não executa porque o sandbox quebra | negado (regra) |
+
+- **Leitura:**
+  - O sandbox do SDK falha fechado (nada executa), mas fica inutilizável num container sem privilégios.
+  - `autoAllowBashIfSandboxed` troca a allowlist pela confiança no sandbox: com ele ligado, qualquer comando é aprovado. Num ambiente onde o sandbox funcionasse com isolamento fraco, isso seria pior que a allowlist.
+- **F-9:** `autoAllowBashIfSandboxed` não deve ser usado. A isolação do nível `write` fica no container do Factory, e não no sandbox do SDK.
 
 ## 6. Mudanças propostas para a spec
 
