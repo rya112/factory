@@ -1,0 +1,10 @@
+name: Task
+description: A concrete piece of work (refactor, chore, documentation)
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What, description: What needs to be done and why. }
+    validations: { required: true }
+  - type: textarea
+    id: done
+    attributes: { label: Done when }

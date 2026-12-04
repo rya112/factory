@@ -1,0 +1,14 @@
+name: Feature
+description: Suggest a new capability
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes: { label: Problem, description: What is hard or impossible today? }
+    validations: { required: true }
+  - type: textarea
+    id: proposal
+    attributes: { label: Proposal, description: What would solve it? }
+  - type: textarea
+    id: acceptance
+    attributes: { label: Acceptance criteria, description: How do we know it is done? }

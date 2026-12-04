@@ -1,0 +1,5 @@
+# Test code and spikes are not deployed; their patterns (e.g. matching a host anywhere in a
+# source file, on purpose) are not security sinks.
+paths-ignore:
+  - '**/test/**'
+  - spikes/**
