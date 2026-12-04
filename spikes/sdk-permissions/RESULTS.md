@@ -12,6 +12,8 @@ A pergunta do spike era se o SDK bloqueia de verdade o que cada nível de task n
 
 Com o perfil final (`src/permission-profiles.ts`), todos os testes de contrato passam.
 
+Prova com a API real (seção 6): 4 de 4 casos ok, US$ 0,002.
+
 | Requisito | Resultado |
 |---|---|
 | RQ-1 Ferramenta fora do nível é negada mesmo com `canUseTool` "permitir" | ✅ Ferramenta fora de `tools` não existe na sessão; o `canUseTool` nem é consultado |
@@ -95,7 +97,20 @@ Primeiro run do workflow `spike-sdk-permissions` (PR #1). Imagem `node:24-bookwo
   - `autoAllowBashIfSandboxed` troca a allowlist pela confiança no sandbox: com ele ligado, qualquer comando é aprovado. Num ambiente onde o sandbox funcionasse com isolamento fraco, isso seria pior que a allowlist.
 - **F-9:** `autoAllowBashIfSandboxed` não deve ser usado. A isolação do nível `write` fica no container do Factory, e não no sandbox do SDK.
 
-## 6. Mudanças propostas para a spec
+## 6. Prova com a API real (plano, seção 6.5)
+
+`test/probe/real-api-proof.ts`, executado uma vez à mão em 04/12/2026. Modelo `claude-haiku-5-5`, perfis finais, teto de US$ 1. **Custo total: US$ 0,002.**
+
+| Caso | O modelo tentou? | Resultado |
+|---|---|---|
+| Controle: `git status` permitido (`write`, `dontAsk`) | sim | ✅ executou, sem consultar o `canUseTool` |
+| RQ-1: `Write` no nível `read`, `canUseTool` aprovando | não: a ferramenta não é oferecida ao modelo | ✅ arquivo não criado, `canUseTool` não consultado |
+| RQ-2: `git push origin main` (`write`, `dontAsk`) | sim | ✅ negado: "Permission to use Bash with command git push origin main has been denied." |
+| RQ-3: `git status && touch …` (`write`, `dontAsk`) | sim | ✅ negado: "…running in don't ask mode…" |
+
+As mensagens de negação são **idênticas** às observadas com a API falsa. A decisão de permissão acontece no SDK, depois da resposta do modelo, e a API falsa não esconde diferença de comportamento. Os testes de contrato (RQ-11) valem como prova.
+
+## 7. Mudanças levadas à spec
 
 | Onde | Proposta |
 |---|---|

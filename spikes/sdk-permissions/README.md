@@ -25,4 +25,10 @@ docker run --rm --network none factory-spike-sdk
 docker run --rm --network none factory-spike-sdk node test/probe/sandbox-probe.ts
 ```
 
+Prova única com a API real (fora do CI; gasta de verdade, teto de US$ 1):
+
+```bash
+ANTHROPIC_API_KEY=... node test/probe/real-api-proof.ts
+```
+
 Requisitos locais: Node 24+ e git. No Windows, o Bash do SDK usa o Git Bash.
