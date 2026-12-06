@@ -6,6 +6,7 @@
 
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import type { Loose } from './fake-anthropic-api.ts';
 
 const LOG = process.env.FAKE_MCP_LOG ?? '';
 
@@ -26,7 +27,7 @@ const TOOL_NAMES = [
 
 const tools = TOOL_NAMES.map((name) => ({
   name,
-  description: `Fake GitHub tool ${name} (spike).`,
+  description: `Fake GitHub tool ${name} (contract tests).`,
   inputSchema: { type: 'object', properties: { owner: { type: 'string' }, repo: { type: 'string' } }, additionalProperties: true },
 }));
 
@@ -37,7 +38,7 @@ function send(msg: unknown): void {
 const rl = createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   if (!line.trim()) return;
-  let msg: any;
+  let msg: Loose;
   try {
     msg = JSON.parse(line);
   } catch {

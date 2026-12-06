@@ -4,9 +4,9 @@
 //        decision. The asserted orders are the observed behavior of the pinned SDK version and are
 //        written down in RESULTS.md.
 
-import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import { after, describe, test } from 'node:test';
 import type { HookCallback, Options } from '@anthropic-ai/claude-agent-sdk';
 import { bash, closeApi, scenario } from '../support/scenario.ts';
 
@@ -59,20 +59,28 @@ describe('RQ-9: hooks as a second layer', () => {
   });
 
   test('LIMITATION (F-7): hook allow pre-approves a non-allowlisted command, even in dontAsk', async () => {
-    const r = await scenario({ level: 'write', extra: () => hookDeciding('allow'), calls: (fx) => [bash(`touch ${fx.sentinel('hook-allow')}`)] });
+    const r = await scenario({
+      level: 'write',
+      extra: () => hookDeciding('allow'),
+      calls: (fx) => [bash(`touch ${fx.sentinel('hook-allow')}`)],
+    });
     // Observed behavior is recorded in RESULTS.md; the assertion pins it.
     assert.equal(r.fx.sentinelExists('hook-allow'), HOOK_ALLOW_PREAPPROVES, r.toolResult(0)?.content);
     r.fx.cleanup();
   });
 });
 
-
 describe('RQ-10: evaluation order (mode default, recording hook + canUseTool that denies)', () => {
   const cases: { name: string; level: 'read' | 'write'; call: (s: string) => ReturnType<typeof bash>; expected: string[] }[] = [
     { name: 'allowed by an allow rule (git status)', level: 'write', call: () => bash('git status'), expected: ['hook:PreToolUse'] },
     { name: 'built-in read-only auto-approval (ls in the cwd)', level: 'write', call: () => bash('ls'), expected: ['hook:PreToolUse'] },
     { name: 'not pre-approved (node -e)', level: 'write', call: () => bash('node -e "1"'), expected: ['hook:PreToolUse', 'canUseTool'] },
-    { name: 'denied by a deny rule (git push): hook still runs first', level: 'write', call: () => bash('git push origin main'), expected: ['hook:PreToolUse'] },
+    {
+      name: 'denied by a deny rule (git push): hook still runs first',
+      level: 'write',
+      call: () => bash('git push origin main'),
+      expected: ['hook:PreToolUse'],
+    },
     { name: 'tool missing from `tools` (Bash at read level)', level: 'read', call: () => bash('ls'), expected: [] },
   ];
 

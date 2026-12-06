@@ -31,8 +31,8 @@ export interface BuiltApp {
   publicRoutes: () => string[];
 }
 
-/** Requests per minute per client address, for every route (routes may set a lower limit). */
-export const RATE_LIMIT_PER_MINUTE = 600;
+/** Requests per minute per client address, for every route (spec RNF8: 120/min; routes may set a lower limit). */
+export const RATE_LIMIT_PER_MINUTE = 120;
 
 const ASSET = /^\/assets\/[A-Za-z0-9._-]+$/;
 

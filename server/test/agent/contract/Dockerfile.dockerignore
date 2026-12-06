@@ -1,0 +1,9 @@
+# Context for the contract-test image (BuildKit reads <Dockerfile>.dockerignore next to the Dockerfile).
+**/node_modules
+**/dist
+.git
+.github
+.env*
+docs
+spikes
+web/src

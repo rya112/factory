@@ -1,34 +1,24 @@
-# Spike: permissões do Claude Agent SDK
+# Spike: permissões do Claude Agent SDK (encerrado)
 
-Testes de contrato que comprovam, na versão fixada do SDK, que cada nível de task (`none`, `read`, `write`) só alcança o que deve. Os resultados e os achados estão em [RESULTS.md](RESULTS.md).
+> **Histórico.** O código e os testes deste spike foram movidos para o servidor no plano 002 (etapa 2 do MVP, `AgentGateway`). Esta pasta guarda só o registro do que foi provado.
 
-## Como funciona
+O spike provou, na versão fixada do SDK (0.3.335), que cada nível de task (`none`, `read`, `write`) só alcança o que deve. Os achados F-1 a F-9 estão em [RESULTS.md](RESULTS.md) e viraram as decisões 33–36 da spec.
 
-- **API falsa local** (`test/support/fake-anthropic-api.ts`): imita o endpoint de mensagens e devolve chamadas de ferramenta roteirizadas. O SDK é apontado para ela por `ANTHROPIC_BASE_URL`. Não usa chave real, não tem custo e o resultado é sempre o mesmo.
-- **MCP falso** (`test/support/fake-mcp-server.ts`): expõe ferramentas com nomes do MCP do GitHub e registra toda chamada.
-- **Fixture descartável** (`test/support/sandbox-fixture.ts`): worktree git com remoto *bare* local (o push é observável sem rede) e arquivos sentinela fora do worktree.
-- "Negado" é conferido pelo **efeito**: arquivo não criado, remoto sem commit novo, MCP sem chamada. A mensagem do SDK não basta. Cada grupo tem um controle positivo, que prova que o teste consegue observar uma chamada permitida.
-- Testes com `LIMITATION` no nome fixam um comportamento ruim conhecido. Se falharem, o SDK mudou e o `RESULTS.md` precisa ser revisto.
+## Onde estão agora
 
-## Rodar
+| Antes (spike) | Agora |
+|---|---|
+| `src/permission-profiles.ts` | `server/src/agent/permissions.ts` (regras inalteradas) |
+| opções montadas em `test/support/run-agent.ts` | `buildSdkOptions()` em `server/src/agent/engine/sdk-engine.ts` (produção) |
+| `test/contract/*.test.ts` | `server/test/agent/contract/*.contract.ts`, rodando contra `buildSdkOptions()` |
+| `test/support/` (API falsa, MCP falso, fixture) | `server/test/agent/support/` |
+| `test/probe/real-api-proof.ts` | `npm run agent:smoke` (task `diagnostic` pelo gateway completo) |
+| workflow `spike-sdk-permissions.yml` | job `contract` do `ci.yml` (container com `--network none`) |
 
-```bash
-npm ci
-npm test                      # ~9 min; nenhuma chamada à API real
-```
-
-No container, como no CI, sem rede:
+## Rodar os testes de contrato
 
 ```bash
-docker build -t factory-spike-sdk .
-docker run --rm --network none factory-spike-sdk
-docker run --rm --network none factory-spike-sdk node test/probe/sandbox-probe.ts
+npm run test:contract         # ~13 min; nenhuma chamada à API real
+docker build -f server/test/agent/contract/Dockerfile -t factory-contract .
+docker run --rm --network none factory-contract
 ```
-
-Prova única com a API real (fora do CI; gasta de verdade, teto de US$ 1):
-
-```bash
-ANTHROPIC_API_KEY=... node test/probe/real-api-proof.ts
-```
-
-Requisitos locais: Node 24+ e git. No Windows, o Bash do SDK usa o Git Bash.

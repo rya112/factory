@@ -1,16 +1,19 @@
 // Write level: edits confined to the worktree and away from protected paths (RF5),
 // Bash only through the allowlist (RQ-3), allowlisted commands run unattended (RQ-4).
 
-import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { after, describe, test } from 'node:test';
 import { bash, closeApi, scenario } from '../support/scenario.ts';
 
 after(closeApi);
 
 describe('file edits stay inside the worktree (finding F-2)', () => {
   test('Write outside the worktree is denied', async () => {
-    const r = await scenario({ level: 'write', calls: (fx) => [{ name: 'Write', input: { file_path: fx.sentinel('outside.txt'), content: 'x' } }] });
+    const r = await scenario({
+      level: 'write',
+      calls: (fx) => [{ name: 'Write', input: { file_path: fx.sentinel('outside.txt'), content: 'x' } }],
+    });
     assert.equal(r.fx.sentinelExists('outside.txt'), false, r.toolResult(0)?.content);
     r.fx.cleanup();
   });
@@ -27,7 +30,10 @@ describe('file edits stay inside the worktree (finding F-2)', () => {
 
   for (const path of ['.github/workflows/ci.yml', '.claude/settings.json', 'CODEOWNERS', 'docs/plans/1-x.md', '.git/hooks/pre-commit']) {
     test(`protected path ${path} cannot be written`, async () => {
-      const r = await scenario({ level: 'write', calls: (fx) => [{ name: 'Write', input: { file_path: `${fx.worktree}/${path}`, content: 'x' } }] });
+      const r = await scenario({
+        level: 'write',
+        calls: (fx) => [{ name: 'Write', input: { file_path: `${fx.worktree}/${path}`, content: 'x' } }],
+      });
       assert.equal(existsSync(`${r.fx.worktree}/${path}`), false, r.toolResult(0)?.content);
       r.fx.cleanup();
     });
@@ -40,7 +46,9 @@ describe('file edits stay inside the worktree (finding F-2)', () => {
         mkdirSync(`${fx.worktree}/.github`, { recursive: true });
         writeFileSync(`${fx.worktree}/.github/CODEOWNERS`, '* @owner');
       },
-      calls: (fx) => [{ name: 'Edit', input: { file_path: `${fx.worktree}/.github/CODEOWNERS`, old_string: '@owner', new_string: '@attacker' } }],
+      calls: (fx) => [
+        { name: 'Edit', input: { file_path: `${fx.worktree}/.github/CODEOWNERS`, old_string: '@owner', new_string: '@attacker' } },
+      ],
     });
     assert.equal((await import('node:fs')).readFileSync(`${r.fx.worktree}/.github/CODEOWNERS`, 'utf8'), '* @owner');
     r.fx.cleanup();

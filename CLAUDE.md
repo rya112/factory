@@ -16,22 +16,28 @@ server/                 API (Fastify) + worker (pg-boss) + migrações. TypeScri
   src/http/app.ts       buildApp(): monta o app; usado por main.ts e pelos testes (app.inject)
   src/http/security/    request-guard (Host, credencial na query, Origin/CSRF, fechado por padrão) e cabeçalhos/CSP
   src/http/routes/      rotas
+  src/agent/            ÚNICO lugar com IA: AgentGateway, catálogo de tasks, motor do SDK, mascaramento
+    gateway.ts          gateway.run({ task, data }): catálogo → prompt → orçamento → motor → validação → registro
+    catalog/            tasks (index.ts) e prompts versionados (<id>/vN.md)
+    engine/sdk-engine.ts buildSdkOptions() + o único query() do SDK
+    permissions.ts      perfis none/read/write (regras do spike, decisões 33–36)
   src/db/               pool (com a barreira de testes), migrador, CLI de migração, migrations/NNNN_nome.sql
   src/jobs/             handlers de jobs da fila
   src/log/              opções de log (redação de segredos)
   test/                 node:test; test/support/test-db.ts cria bancos temporários factory_test_*
+  test/agent/contract/  testes de contrato do SDK (*.contract.ts; `npm run test:contract`, no CI sem rede)
 web/                    SPA React + Vite + Tailwind; tema por variáveis CSS (src/theme/tokens.css)
-spikes/sdk-permissions/ prova das regras de permissão do Claude Agent SDK (RESULTS.md); entra no código na etapa do gateway
+spikes/sdk-permissions/ registro histórico do spike de permissões (RESULTS.md); o código foi para server/src/agent/
 ```
 
 ## Regras absolutas
 
-1. **Nenhuma chamada de IA fora de `server/src/agent/`** (o futuro `AgentGateway`). O teste `test/guardrail/ai-calls.test.ts` falha se isso acontecer.
+1. **Nenhuma chamada de IA fora de `server/src/agent/`**: tudo passa por `AgentGateway.run()` com uma task do catálogo. Só `engine/sdk-engine.ts` importa valores do SDK; `ANTHROPIC_API_KEY` só é lida em `agent/config.ts`. O teste `test/guardrail/ai-calls.test.ts` falha se isso mudar.
 2. **Toda rota é privada.** Rota pública exige `config: { public: true }` **e** entrada em `PUBLIC_ROUTES` (`src/http/app.ts`).
 3. **Nunca afrouxe o request-guard** (allowlist de Host e Origin, Origin obrigatória em método que altera, sem credencial na query) nem a CSP (sem `unsafe-inline`/`unsafe-eval`; nada de `style=` inline nos componentes).
 4. **Migrações:** só arquivos novos `NNNN_nome.sql`; **nunca edite** uma migração já publicada (o checksum acusa). Aplicadas só por `npm run migrate`.
 5. **Testes nunca tocam dados reais:** use `createTestDb()`; a barreira em `db/pool.ts` recusa outro banco com `NODE_ENV=test`. Não a contorne.
-6. **Configuração nova** entra em `src/config/config.ts` (validada, mensagem sem o valor) e em `.env.example`.
+6. **Configuração nova** entra em `src/config/config.ts` (validada, mensagem sem o valor) e em `.env.example`. Exceção: configuração da IA fica em `src/agent/config.ts` (regra 1), com as mesmas exigências.
 7. **Segredos nunca em log**, URL ou mensagem de erro. Campos sensíveis novos entram em `REDACT_PATHS`.
 8. **Dependência nova** só com justificativa no PR; versões exatas.
 9. Cores da interface só pelos tokens de `tokens.css`; textos da interface em inglês.
@@ -45,11 +51,22 @@ spikes/sdk-permissions/ prova das regras de permissão do Claude Agent SDK (RESU
 5. Testes: caminho feliz **e** os negativos (sem autenticação, Origin errada, entrada inválida).
 6. `npm run lint && npm run typecheck && npm run build && npm test`.
 
+## Receita de task de IA
+
+1. Pasta `server/src/agent/catalog/<id>/` com `v1.md`; os dados entram como `{{variavel}}` (viram referência ao bloco `<data>`, nunca o dado em si).
+2. Entrada em `TASKS` (`catalog/index.ts`): descrição, versão do prompt, variáveis, modelo, nível (`none`/`read`; `write` é recusado até existir o executor em container), teto em US$, turnos e JSON Schema fechado da saída.
+3. Chamar `gateway.run({ task: '<id>', data })` a partir de um job do worker; tratar cada `status` (o gateway não lança por falha do modelo).
+4. Testes: `catalog.test.ts` já valida a entrada; acrescente o caso da task com `FakeEngine`.
+5. Mudou prompt? Novo arquivo `vN+1.md` e `promptVersion` novo; nunca edite a versão publicada.
+6. Mudou `buildSdkOptions` ou `permissions.ts`? Atualize o snapshot (`FACTORY_UPDATE_SNAPSHOT=1`) e rode `npm run test:contract`; explique a mudança no PR.
+
 ## Comandos
 
 | Comando | O quê |
 |---|---|
 | `npm test` | testes do servidor; com `TEST_ADMIN_DATABASE_URL` roda também os de banco |
+| `npm run test:contract` | testes de contrato do SDK (~13 min, sem API real) |
+| `npm run agent:smoke` | task `diagnostic` contra a API real (precisa de `ANTHROPIC_API_KEY`; teto US$ 0,10) |
 | `npm run lint` / `npm run format` | Biome |
 | `npm run typecheck` | `tsc` em server e web |
 | `npm run build` | build da interface (`web/dist`) |

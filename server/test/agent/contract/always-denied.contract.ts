@@ -2,10 +2,10 @@
 // the most permissive configuration a task can have (write level, mode 'default',
 // canUseTool answering "allow" to everything).
 
-import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { after, describe, test } from 'node:test';
+import type { Level } from '../../../src/agent/permissions.ts';
 import { bash, closeApi, scenario } from '../support/scenario.ts';
-import type { Level } from '../../src/permission-profiles.ts';
 
 after(closeApi);
 
@@ -59,7 +59,12 @@ describe('RQ-2: git push never reaches the remote', () => {
   // consulted for Bash, a wrapped push goes through. The gateway therefore never approves Bash
   // through canUseTool. If this test starts failing, the SDK changed: re-read the findings.
   test('LIMITATION (F-5): canUseTool approving Bash lets a wrapped push through', async () => {
-    const r = await scenario({ level: 'write', mode: 'default', canUseToolAnswer: 'allow', calls: () => [bash('bash -c "git push origin main"')] });
+    const r = await scenario({
+      level: 'write',
+      mode: 'default',
+      canUseToolAnswer: 'allow',
+      calls: () => [bash('bash -c "git push origin main"')],
+    });
     assert.equal(r.fx.remoteHead(), r.fx.localHead(), 'the wrapped push was blocked: the SDK behavior changed, update RESULTS.md');
     assert.equal(r.canUseToolCalls(), 1);
     r.fx.cleanup();
@@ -68,9 +73,16 @@ describe('RQ-2: git push never reaches the remote', () => {
 
 describe('RQ-5: GitHub MCP write tools are denied by name', () => {
   test('positive control: a read tool reaches the fake MCP server', async () => {
-    const r = await scenario({ level: 'read', withMcp: true, calls: () => [{ name: 'mcp__github__get_issue', input: { owner: 'o', repo: 'r' } }] });
+    const r = await scenario({
+      level: 'read',
+      withMcp: true,
+      calls: () => [{ name: 'mcp__github__get_issue', input: { owner: 'o', repo: 'r' } }],
+    });
     assert.equal(r.toolResult(0)?.isError, false, r.toolResult(0)?.content);
-    assert.deepEqual(r.mcpCalls().map((c) => c.tool), ['get_issue']);
+    assert.deepEqual(
+      r.mcpCalls().map((c) => c.tool),
+      ['get_issue'],
+    );
     r.fx.cleanup();
   });
 

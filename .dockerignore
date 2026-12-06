@@ -7,3 +7,5 @@ docs
 spikes
 **/*.md
 server/test
+# Task prompts are code (plan 002): they ship with the image.
+!server/src/agent/catalog/**/*.md

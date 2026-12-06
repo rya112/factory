@@ -5,7 +5,7 @@ x-app: &app
   build: .
   image: factory:local
   env_file: .env
-  environment:
+  environment: &app-env
     DATABASE_URL: postgres://factory:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/factory
   read_only: true
   tmpfs: [/tmp]
@@ -32,6 +32,9 @@ services:
 
   migrate:
     <<: *app
+    environment:
+      <<: *app-env
+      ANTHROPIC_API_KEY: ""
     command: [node, server/src/db/migrate-cli.ts]
     volumes: [backups:/backups]
     networks: [backend]
@@ -42,6 +45,10 @@ services:
 
   app:
     <<: *app
+    # The API only enqueues AI work; only the worker gets ANTHROPIC_API_KEY (plan 002, D-5).
+    environment:
+      <<: *app-env
+      ANTHROPIC_API_KEY: ""
     ports: ["127.0.0.1:${FACTORY_PORT:-8080}:8080"]
     networks: [backend, egress]
     depends_on:

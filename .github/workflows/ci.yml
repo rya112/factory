@@ -78,6 +78,9 @@ jobs:
           curl -s -H 'Host: localhost:8080' http://127.0.0.1:8080/ | grep -q '<div id="root">'
           docker compose ps --format '{{.Service}} {{.State}}'
           docker compose logs --no-color migrate | grep -q 'applied 1 migration'
+          # Task prompts ship with the image (plan 002); the worker starts without ANTHROPIC_API_KEY (RQ-14).
+          docker run --rm --entrypoint node factory:local -e "require('fs').accessSync('server/src/agent/catalog/diagnostic/v1.md')"
+          test "$(docker compose ps --format '{{.Service}} {{.State}}' worker)" = 'worker running'
       - name: logs on failure
         if: failure()
         run: docker compose logs --no-color
@@ -90,6 +93,19 @@ jobs:
           exit-code: '1'
       - run: docker compose down -v
         if: always()
+
+  contract:
+    name: SDK contract tests (no network)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build test image
+        run: docker build -f server/test/agent/contract/Dockerfile -t factory-contract .
+      - name: Contract tests (plan 002, RQ-5)
+        run: docker run --rm --network none factory-contract
 
   secrets:
     name: gitleaks
