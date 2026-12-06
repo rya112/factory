@@ -1,0 +1,3 @@
+# False positive: a fake sk-ant- sample in a contract test (no real key), replaced by a
+# low-entropy value in the next commit. Fingerprint of the finding in commit 3c3acb6.
+3c3acb6e89d6e886c611c612e9d4684a06c69e2c:server/test/agent/contract/gateway-sdk.contract.ts:generic-api-key:15

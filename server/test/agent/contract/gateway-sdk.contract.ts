@@ -12,7 +12,8 @@ import { api, closeApi } from '../support/scenario.ts';
 
 after(closeApi);
 
-const SECRET = ['sk', '-ant-', 'api03-', 'Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2'].join('');
+// Low-entropy fake in the sk-ant- format: matches the masking rule, not a secret scanner.
+const FAKE_KEY = ['sk', '-ant-', 'api03-', 'x'.repeat(24)].join('');
 
 async function setup(finalOutput: unknown) {
   const a = await api();
@@ -68,10 +69,10 @@ describe('gateway + SdkEngine + fake API', () => {
 
   test('a secret in the data never reaches the API', async () => {
     const { a, gateway } = await setup({ echo: 'x', status: 'ok' });
-    const r = await gateway.run({ task: 'diagnostic', data: { token: `${SCENARIO_MARKER} ${SECRET}` } });
+    const r = await gateway.run({ task: 'diagnostic', data: { token: `${SCENARIO_MARKER} ${FAKE_KEY}` } });
     assert.equal(r.status, 'ok', r.error);
     const sent = JSON.stringify(a.requests.map((q) => q.body));
-    assert.ok(!sent.includes(SECRET), 'secret sent to the API');
+    assert.ok(!sent.includes(FAKE_KEY), 'secret sent to the API');
     assert.ok(sent.includes('[masked:anthropic-key]'));
   });
 });
