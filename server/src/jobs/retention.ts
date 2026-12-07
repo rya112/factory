@@ -5,6 +5,7 @@
 import { recordAudit } from '../agent/audit.ts';
 import type { RetentionDays } from '../agent/config.ts';
 import type { Pool } from '../db/pool.ts';
+import { purgeDeliveries } from '../github/webhook.ts';
 
 export const RETENTION_QUEUE = 'system.retention';
 export const RETENTION_CRON = '30 3 * * *';
@@ -12,6 +13,7 @@ export const RETENTION_CRON = '30 3 * * *';
 export interface PurgeResult {
   auditEvents: number;
   transcripts: number;
+  webhookDeliveries: number;
 }
 
 export async function runRetention(pool: Pool, days: RetentionDays): Promise<PurgeResult> {
@@ -22,7 +24,11 @@ export async function runRetention(pool: Pool, days: RetentionDays): Promise<Pur
     const audit = await c.query('DELETE FROM audit_events WHERE at < now() - make_interval(days => $1)', [days.audit]);
     const transcripts = await c.query('DELETE FROM agent_transcripts WHERE at < now() - make_interval(days => $1)', [days.transcripts]);
     await c.query("SELECT set_config('factory.retention', 'off', true)");
-    const result = { auditEvents: audit.rowCount ?? 0, transcripts: transcripts.rowCount ?? 0 };
+    const result = {
+      auditEvents: audit.rowCount ?? 0,
+      transcripts: transcripts.rowCount ?? 0,
+      webhookDeliveries: await purgeDeliveries(c),
+    };
     await recordAudit(c, { actor: 'system', action: 'retention.purged', details: { ...result, retentionDays: days } });
     await c.query('COMMIT');
     return result;

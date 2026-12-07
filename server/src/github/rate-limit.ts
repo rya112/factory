@@ -58,3 +58,17 @@ export function rateLimitWait(
   }
   return Math.min(1000 * 2 ** attempt, MAX_WAIT_MS);
 }
+
+/** Below this fraction of the quota left, non-urgent jobs wait (spec RNF8; plan 003, RQ-14). */
+export const QUOTA_RESERVE = 0.1;
+
+/**
+ * True when any known quota of the installation (REST or GraphQL) is below the reserve and its
+ * window has not reset yet. Unknown quota = not below (the first call of the job will learn it).
+ */
+export function quotaBelowReserve(limits: RateLimits, installationId: number, nowMs: number = Date.now()): boolean {
+  return [`installation:${installationId}`, `installation:${installationId}:graphql`].some((scope) => {
+    const q = limits.get(scope);
+    return q !== undefined && q.resetAt > nowMs && q.remaining < q.limit * QUOTA_RESERVE;
+  });
+}

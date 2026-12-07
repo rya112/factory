@@ -73,3 +73,24 @@ export function loadGitHubConfig(
   if (problems.length) throw new ConfigError(problems);
   return { app, pollSeconds };
 }
+
+export interface GitHubWebhookConfig {
+  /** Shared secret of the App webhook (HMAC-SHA256 of the raw body). */
+  secret: string;
+}
+
+/** Shortest accepted webhook secret (GitHub does not enforce one; a short secret is guessable). */
+export const MIN_WEBHOOK_SECRET_LENGTH = 20;
+
+/**
+ * Webhook configuration, read by the API (plan 003, RQ-11). Separate from the App config on
+ * purpose: the API never reads the private key. Unset = the webhook route does not exist.
+ */
+export function loadGitHubWebhookConfig(env: Env = process.env): GitHubWebhookConfig | undefined {
+  const secret = env.GITHUB_WEBHOOK_SECRET ?? '';
+  if (secret === '') return undefined;
+  if (secret.length < MIN_WEBHOOK_SECRET_LENGTH || secret.trim() !== secret) {
+    throw new ConfigError([`GITHUB_WEBHOOK_SECRET must be at least ${MIN_WEBHOOK_SECRET_LENGTH} characters, without surrounding spaces`]);
+  }
+  return { secret };
+}
