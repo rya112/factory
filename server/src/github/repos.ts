@@ -4,7 +4,7 @@
 
 import { recordAudit } from '../agent/audit.ts';
 import type { Pool } from '../db/pool.ts';
-import type { GitHubClient, Repository } from './client.ts';
+import { type GitHubClient, GitHubError, type Repository } from './client.ts';
 
 export type Protection = 'pull_request' | 'protected_unverified' | 'none';
 
@@ -137,7 +137,12 @@ export async function checkProtection(
   name: string,
   branch: string,
 ): Promise<Protection> {
-  const rules = await client.getBranchRules(installationId, owner, name, branch);
+  // GitHub answers 403 when rulesets are unavailable (private repository on the Free plan).
+  // Treat that as "no ruleset": the result can only be weaker protection, never stronger (fail closed).
+  const rules = await client.getBranchRules(installationId, owner, name, branch).catch((e: unknown) => {
+    if (e instanceof GitHubError && e.status === 403) return [];
+    throw e;
+  });
   if (rules.some((r) => r.type === 'pull_request')) return 'pull_request';
   const b = await client.getBranch(installationId, owner, name, branch);
   return b.protected ? 'protected_unverified' : 'none';

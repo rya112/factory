@@ -30,6 +30,8 @@ export interface FakeRepo {
   default_branch?: string;
   /** Rule types on the default branch, e.g. ['pull_request']. */
   rules?: string[];
+  /** Rulesets unavailable (private repository on the Free plan): the rules endpoint answers 403. */
+  rulesUnavailable?: boolean;
   /** Classic protection flag of the default branch. */
   protectedBranch?: boolean;
   issues?: FakeIssue[];
@@ -223,6 +225,8 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
       const branch = r.default_branch ?? 'main';
       if (rest === '') return send(200, repoJson(r));
       if (rest === `/branches/${branch}`) return send(200, { name: branch, protected: r.protectedBranch ?? false });
+      if (rest === `/rules/branches/${branch}` && r.rulesUnavailable)
+        return send(403, { message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.' });
       if (rest === `/rules/branches/${branch}`)
         return send(
           200,

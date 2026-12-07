@@ -137,6 +137,17 @@ describe('GitHub sync', { skip: skipWithoutDb }, () => {
       assert.match(r.warning ?? '', /does not require pull requests/);
       assert.equal((await findRepository(db.pool, 'acme/docs')).default_branch_protection, 'none');
     });
+
+    test('rulesets unavailable (403, private repository on the Free plan): treated as no protection', async () => {
+      await discover(db.pool, client);
+      const docs = gh.installations[0]?.repos.find((x) => x.name === 'docs');
+      assert.ok(docs);
+      docs.rulesUnavailable = true;
+      const r = await enableRepository(db.pool, client, 'acme/docs');
+      assert.equal(r.protection, 'none');
+      assert.match(r.warning ?? '', /does not require pull requests/);
+      assert.equal((await findRepository(db.pool, 'acme/docs')).enabled, true);
+    });
   });
 
   describe('RQ-6, RQ-7, RQ-8: polling', () => {
