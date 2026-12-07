@@ -21,8 +21,10 @@ server/                 API (Fastify) + worker (pg-boss) + migrações. TypeScri
     catalog/            tasks (index.ts) e prompts versionados (<id>/vN.md)
     engine/sdk-engine.ts buildSdkOptions() + o único query() do SDK
     permissions.ts      perfis none/read/write (regras do spike, decisões 33–36)
+    pg-ledger.ts        registro no Postgres: reserva de orçamento (budget.ts), agent_runs, auditoria (audit.ts), transcrições
+    runtime.ts          createGateway(): o gateway de produção, criado no worker
   src/db/               pool (com a barreira de testes), migrador, CLI de migração, migrations/NNNN_nome.sql
-  src/jobs/             handlers de jobs da fila
+  src/jobs/             handlers de jobs da fila (heartbeat, execuções presas, retenção)
   src/log/              opções de log (redação de segredos)
   test/                 node:test; test/support/test-db.ts cria bancos temporários factory_test_*
   test/agent/contract/  testes de contrato do SDK (*.contract.ts; `npm run test:contract`, no CI sem rede)
@@ -36,11 +38,12 @@ spikes/sdk-permissions/ registro histórico do spike de permissões (RESULTS.md)
 2. **Toda rota é privada.** Rota pública exige `config: { public: true }` **e** entrada em `PUBLIC_ROUTES` (`src/http/app.ts`).
 3. **Nunca afrouxe o request-guard** (allowlist de Host e Origin, Origin obrigatória em método que altera, sem credencial na query) nem a CSP (sem `unsafe-inline`/`unsafe-eval`; nada de `style=` inline nos componentes).
 4. **Migrações:** só arquivos novos `NNNN_nome.sql`; **nunca edite** uma migração já publicada (o checksum acusa). Aplicadas só por `npm run migrate`.
-5. **Testes nunca tocam dados reais:** use `createTestDb()`; a barreira em `db/pool.ts` recusa outro banco com `NODE_ENV=test`. Não a contorne.
-6. **Configuração nova** entra em `src/config/config.ts` (validada, mensagem sem o valor) e em `.env.example`. Exceção: configuração da IA fica em `src/agent/config.ts` (regra 1), com as mesmas exigências.
-7. **Segredos nunca em log**, URL ou mensagem de erro. Campos sensíveis novos entram em `REDACT_PATHS`.
-8. **Dependência nova** só com justificativa no PR; versões exatas.
-9. Cores da interface só pelos tokens de `tokens.css`; textos da interface em inglês.
+5. **Auditoria é só de inserção:** `audit_events` só recebe `INSERT` (use `recordAudit`); o banco recusa `UPDATE`, `TRUNCATE` e `DELETE` fora do job de retenção. Não remova o trigger.
+6. **Testes nunca tocam dados reais:** use `createTestDb()`; a barreira em `db/pool.ts` recusa outro banco com `NODE_ENV=test`. Não a contorne.
+7. **Configuração nova** entra em `src/config/config.ts` (validada, mensagem sem o valor) e em `.env.example`. Exceção: configuração da IA fica em `src/agent/config.ts` (regra 1), com as mesmas exigências.
+8. **Segredos nunca em log**, URL ou mensagem de erro. Campos sensíveis novos entram em `REDACT_PATHS`.
+9. **Dependência nova** só com justificativa no PR; versões exatas.
+10. Cores da interface só pelos tokens de `tokens.css`; textos da interface em inglês.
 
 ## Receita de feature
 
