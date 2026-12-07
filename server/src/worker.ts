@@ -10,6 +10,9 @@ import { loadConfig } from './config/config.ts';
 import { assertSchemaCurrent } from './db/migrator.ts';
 import { createPool } from './db/pool.ts';
 import { assertDatabaseAllowed } from './db/test-barrier.ts';
+import { GitHubClient } from './github/client.ts';
+import { type GitHubConfig, loadGitHubConfig } from './github/config.ts';
+import { GITHUB_DISCOVER_CRON, GITHUB_DISCOVER_QUEUE, GITHUB_POLL_CRON, GITHUB_POLL_QUEUE, runDiscover, runPoll } from './jobs/github.ts';
 import { HEARTBEAT_CRON, HEARTBEAT_QUEUE, runHeartbeat } from './jobs/heartbeat.ts';
 import { RETENTION_CRON, RETENTION_QUEUE, runRetention } from './jobs/retention.ts';
 import { markStaleRuns, STALE_RUNS_CRON, STALE_RUNS_QUEUE } from './jobs/stale-runs.ts';
@@ -19,9 +22,20 @@ export interface Worker {
   boss: PgBoss;
   /** Used by the AI task jobs (stages 4 and 5). */
   gateway: ProductionGateway;
+  /** Undefined when the GitHub App is not configured. */
+  github: GitHubClient | undefined;
 }
 
-export async function startWorker(databaseUrl: string, log: pino.Logger, agent: AgentConfig = loadAgentConfig()): Promise<Worker> {
+export interface WorkerOptions {
+  agent?: AgentConfig;
+  github?: GitHubConfig;
+  /** Tests only: fake GitHub API. */
+  githubBaseUrl?: string;
+}
+
+export async function startWorker(databaseUrl: string, log: pino.Logger, opts: WorkerOptions = {}): Promise<Worker> {
+  const agent = opts.agent ?? loadAgentConfig();
+  const githubConfig = opts.github ?? loadGitHubConfig();
   assertDatabaseAllowed(databaseUrl);
   const pool = createPool(databaseUrl, { max: 4, applicationName: 'factory-worker' });
   await assertSchemaCurrent(pool);
@@ -52,9 +66,30 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, agent: 
     log.info({ purged }, 'retention');
   });
 
+  // GitHub sync (plan 003): only when the App is configured.
+  let github: GitHubClient | undefined;
+  if (githubConfig.app) {
+    const client = new GitHubClient({ app: githubConfig.app, ...(opts.githubBaseUrl ? { baseUrl: opts.githubBaseUrl } : {}) });
+    github = client;
+    await boss.createQueue(GITHUB_DISCOVER_QUEUE, { policy: 'singleton' });
+    await boss.schedule(GITHUB_DISCOVER_QUEUE, GITHUB_DISCOVER_CRON);
+    await boss.work(GITHUB_DISCOVER_QUEUE, () => runDiscover(pool, client, log));
+    await boss.send(GITHUB_DISCOVER_QUEUE, {});
+    await boss.createQueue(GITHUB_POLL_QUEUE, { policy: 'singleton' });
+    await boss.schedule(GITHUB_POLL_QUEUE, GITHUB_POLL_CRON);
+    await boss.work(GITHUB_POLL_QUEUE, () => runPoll(pool, client, githubConfig.pollSeconds, log));
+  }
+
   boss.once('stopped', () => void pool.end());
-  log.info({ ai: agent.apiKey ? 'enabled' : 'disabled (no API key configured)', budget: agent.budget }, 'worker started');
-  return { boss, gateway };
+  log.info(
+    {
+      ai: agent.apiKey ? 'enabled' : 'disabled (no API key configured)',
+      github: githubConfig.app ? `enabled (poll every ${githubConfig.pollSeconds}s)` : 'disabled (GitHub App not configured)',
+      budget: agent.budget,
+    },
+    'worker started',
+  );
+  return { boss, gateway, github };
 }
 
 if (import.meta.main) {

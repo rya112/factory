@@ -1,0 +1,77 @@
+// Repository registration until the interface exists (plan 003, RQ-5, D-4).
+//   npm run repos -- list
+//   npm run repos -- discover
+//   npm run repos -- enable owner/name
+//   npm run repos -- disable owner/name
+// In Docker: docker compose run --rm worker node server/src/cli/repos.ts enable owner/name
+
+import { loadConfig } from '../config/config.ts';
+import { assertSchemaCurrent } from '../db/migrator.ts';
+import { createPool, type Pool } from '../db/pool.ts';
+import { GitHubClient } from '../github/client.ts';
+import { loadGitHubConfig } from '../github/config.ts';
+import { disableRepository, discover, enableRepository, listRepositories, RepositoryError } from '../github/repos.ts';
+
+const USAGE = 'usage: repos list | discover | enable <owner/name> | disable <owner/name>';
+
+function client(): GitHubClient {
+  const { app } = loadGitHubConfig();
+  if (!app) throw new RepositoryError('the GitHub App is not configured (GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_FILE)');
+  return new GitHubClient({ app });
+}
+
+async function run(pool: Pool, [cmd, arg]: string[]): Promise<void> {
+  switch (cmd) {
+    case 'list': {
+      const rows = await listRepositories(pool);
+      if (!rows.length) console.log('No repositories yet. Install the GitHub App on a repository, then run: repos discover');
+      for (const r of rows) {
+        const state = !r.accessible ? 'no access' : r.enabled ? 'enabled' : 'disabled';
+        const polled = r.last_polled_at ? r.last_polled_at.toISOString() : 'never';
+        console.log(
+          `${`${r.owner}/${r.name}`.padEnd(40)} ${state.padEnd(10)} protection=${r.default_branch_protection ?? 'unchecked'} last poll=${polled}${r.last_poll_error ? ` error=${r.last_poll_error}` : ''}`,
+        );
+      }
+      return;
+    }
+    case 'discover': {
+      const r = await discover(pool, client());
+      console.log(`installations: ${r.installations}, repositories: ${r.repositories}`);
+      if (r.added.length) console.log(`new (disabled): ${r.added.join(', ')}`);
+      if (r.lostAccess.length) console.log(`no longer reachable: ${r.lostAccess.join(', ')}`);
+      return;
+    }
+    case 'enable': {
+      if (!arg) throw new RepositoryError(USAGE);
+      const c = client();
+      await discover(pool, c);
+      const r = await enableRepository(pool, c, arg);
+      console.log(`enabled ${r.repo} (default branch protection: ${r.protection})`);
+      if (r.warning) console.log(`WARNING: ${r.warning}`);
+      return;
+    }
+    case 'disable': {
+      if (!arg) throw new RepositoryError(USAGE);
+      console.log(`disabled ${await disableRepository(pool, arg)}`);
+      return;
+    }
+    default:
+      throw new RepositoryError(USAGE);
+  }
+}
+
+if (import.meta.main) {
+  const config = loadConfig();
+  const pool = createPool(config.databaseUrl, { max: 2, applicationName: 'factory-cli' });
+  try {
+    await assertSchemaCurrent(pool);
+    await run(pool, process.argv.slice(2));
+  } catch (err) {
+    console.error(`repos: ${(err as Error).message}`);
+    process.exitCode = 1;
+  } finally {
+    await pool.end();
+  }
+}
+
+export { run as runReposCli };

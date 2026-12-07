@@ -57,6 +57,8 @@ services:
   worker:
     <<: *app
     command: [node, server/src/worker.ts]
+    # GitHub App private key (plan 003): only the worker sees ./secrets, read-only.
+    volumes: ["./secrets:/run/factory-secrets:ro"]
     networks: [backend, egress]
     depends_on:
       migrate: { condition: service_completed_successfully }

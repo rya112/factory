@@ -5,17 +5,20 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import pino from 'pino';
 import { loadAgentConfig } from '../src/agent/config.ts';
+import { loadGitHubConfig } from '../src/github/config.ts';
 import { buildApp } from '../src/http/app.ts';
+import { GITHUB_DISCOVER_QUEUE, GITHUB_POLL_QUEUE } from '../src/jobs/github.ts';
 import { HEARTBEAT_QUEUE } from '../src/jobs/heartbeat.ts';
 import { RETENTION_QUEUE } from '../src/jobs/retention.ts';
 import { STALE_RUNS_QUEUE } from '../src/jobs/stale-runs.ts';
 import { startWorker } from '../src/worker.ts';
+import { startFakeGitHub } from './github/support/fake-github.ts';
 import { createTestDb, skipWithoutDb } from './support/test-db.ts';
 
 describe('RQ-11: worker and queue', { skip: skipWithoutDb }, () => {
   test('a heartbeat job sent to the queue is processed and recorded', async () => {
     const db = await createTestDb();
-    const { boss } = await startWorker(db.url, pino({ level: 'silent' }), loadAgentConfig({}));
+    const { boss } = await startWorker(db.url, pino({ level: 'silent' }), { agent: loadAgentConfig({}), github: loadGitHubConfig({}) });
     try {
       const schedules = await boss.getSchedules();
       assert.ok(
@@ -41,6 +44,38 @@ describe('RQ-11: worker and queue', { skip: skipWithoutDb }, () => {
       assert.ok(runs >= 1, 'heartbeat was not recorded');
     } finally {
       await boss.stop({ graceful: false });
+      await db.drop();
+    }
+  });
+});
+
+describe('plan 003: worker with the GitHub App configured', { skip: skipWithoutDb }, () => {
+  test('discovery runs at startup and the GitHub jobs are scheduled', async () => {
+    const db = await createTestDb();
+    const gh = await startFakeGitHub([{ id: 7, account: 'acme', repos: [{ id: 70, owner: 'acme', name: 'api' }] }]);
+    const { boss, github } = await startWorker(db.url, pino({ level: 'silent' }), {
+      agent: loadAgentConfig({}),
+      github: { app: { appId: gh.appId, privateKey: gh.privateKey }, pollSeconds: 120 },
+      githubBaseUrl: gh.url,
+    });
+    try {
+      assert.ok(github);
+      const schedules = await boss.getSchedules();
+      for (const q of [GITHUB_DISCOVER_QUEUE, GITHUB_POLL_QUEUE])
+        assert.ok(
+          schedules.some((s) => s.name === q),
+          `${q} scheduled`,
+        );
+      const deadline = Date.now() + 20_000;
+      let repos = 0;
+      while (Date.now() < deadline && repos === 0) {
+        repos = (await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM repositories')).rows[0]?.n ?? 0;
+        if (!repos) await new Promise((res) => setTimeout(res, 250));
+      }
+      assert.equal(repos, 1, 'discovery did not run at startup');
+    } finally {
+      await boss.stop({ graceful: false });
+      await gh.close();
       await db.drop();
     }
   });

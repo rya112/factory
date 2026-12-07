@@ -2,7 +2,7 @@
 
 Sistema baseado no Claude que gerencia o ciclo de desenvolvimento de software de um ou mais repositórios do GitHub — **triagem → planejamento → desenvolvimento → testes → revisão** — com aprovação humana nos pontos de risco, rodando em Docker e com interface web própria.
 
-> **Status:** base do projeto pronta (servidor, banco, fila, interface vazia, CI). As funcionalidades chegam nas próximas etapas: o sistema ainda **não** se conecta ao GitHub nem usa o Claude.
+> **Status:** em construção. Já funcionam: a base (servidor, banco, fila, CI), o ponto único de uso do Claude (com limite de gasto e auditoria) e a leitura dos repositórios do GitHub. A triagem, o planejamento e a interface chegam nas próximas etapas.
 
 ## Como rodar
 
@@ -40,6 +40,42 @@ Sistema baseado no Claude que gerencia o ciclo de desenvolvimento de software de
 
 Para parar: `docker compose down`. Os dados ficam guardados; para apagar **tudo**, inclusive o banco: `docker compose down -v`.
 
+### Conectar o Claude (opcional)
+
+Sem chave, o Factory funciona, mas recusa toda tarefa de IA. Para ligar, coloque no `.env` a sua chave da [Anthropic Console](https://console.anthropic.com/) em `ANTHROPIC_API_KEY`. Só o container `worker` recebe a chave. Os limites de gasto (US$ 20 por repositório por dia, US$ 300 por mês) podem ser mudados no `.env`.
+
+### Conectar o GitHub
+
+O Factory usa uma **GitHub App** própria (sua), nunca um token pessoal. Nesta etapa ela só **lê**.
+
+1. Abra **https://github.com/settings/apps/new** e preencha:
+   - **GitHub App name:** um nome único, ex.: `factory-seu-usuario`;
+   - **Homepage URL:** `http://localhost:8080`;
+   - **Webhook:** desmarque **Active** (o Factory busca as novidades sozinho a cada 2 minutos);
+   - **Repository permissions**, todas **Read-only**: `Checks`, `Contents`, `Issues`, `Metadata`, `Pull requests`. Nenhuma outra permissão;
+   - **Where can this GitHub App be installed?** `Only on this account`.
+2. Clique em **Create GitHub App**. Anote o **App ID** que aparece no topo.
+3. Na mesma página, em **Private keys**, clique em **Generate a private key**. O navegador baixa um arquivo `.pem`.
+4. Na pasta do Factory, guarde a chave em `secrets/github-app.pem` (a pasta `secrets/` nunca vai para o Git):
+   ```bash
+   mkdir -p secrets
+   mv ~/Downloads/*.private-key.pem secrets/github-app.pem
+   ```
+   No Linux, deixe o arquivo legível só para o usuário do container: `sudo chown 1000 secrets/github-app.pem && chmod 400 secrets/github-app.pem`.
+5. No `.env`:
+   ```
+   GITHUB_APP_ID=123456
+   GITHUB_APP_PRIVATE_KEY_FILE=/run/factory-secrets/github-app.pem
+   ```
+6. Instale a App: na página da App, **Install App** → sua conta → **Only select repositories** → escolha os repositórios.
+7. **Proteja a branch padrão** de cada repositório: em **Settings → Rules → Rulesets**, crie uma regra para a branch padrão com **Require a pull request before merging**, **sem** a App na lista de bypass. Sem isso, o Factory sincroniza, mas não vai abrir PRs nesse repositório quando ganhar essa função.
+8. Suba de novo (`docker compose up -d`) e ligue cada repositório:
+   ```bash
+   docker compose run --rm worker node server/src/cli/repos.ts list
+   docker compose run --rm worker node server/src/cli/repos.ts enable seu-usuario/seu-repositorio
+   ```
+   Para parar de sincronizar um repositório: `... repos.ts disable seu-usuario/seu-repositorio`.
+
 ### Problemas comuns
 
 | Sintoma | Causa provável | O que fazer |
@@ -50,6 +86,10 @@ Para parar: `docker compose down`. Os dados ficam guardados; para apagar **tudo*
 | Porta 8080 ocupada | Outro programa usa a porta | Troque `FACTORY_PORT` e ajuste `ALLOWED_HOSTS`/`ALLOWED_ORIGINS` para a nova porta |
 | `pending migrations` nos logs | O banco está numa versão anterior | `docker compose run --rm migrate` (faz backup antes) |
 | `Cannot connect to the Docker daemon` | Docker desligado | Abra o Docker Desktop e espere ficar verde |
+| `GITHUB_APP_PRIVATE_KEY_FILE cannot be read` | Chave fora de `secrets/` ou sem permissão de leitura | Confira o passo 4 de "Conectar o GitHub" |
+| `repos: ... is not reachable by the GitHub App` | A App não está instalada nesse repositório | Passo 6: inclua o repositório na instalação |
+| `WARNING: the default branch ... does not require pull requests` | Branch padrão sem regra de PR | Passo 7 |
+| `Resource not accessible by integration` nos logs | Falta uma permissão da App | Confira o passo 1; depois de mudar permissões, aceite a atualização em **Settings → Applications** |
 
 ## Desenvolvimento
 

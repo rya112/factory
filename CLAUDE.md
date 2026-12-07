@@ -23,6 +23,11 @@ server/                 API (Fastify) + worker (pg-boss) + migrações. TypeScri
     permissions.ts      perfis none/read/write (regras do spike, decisões 33–36)
     pg-ledger.ts        registro no Postgres: reserva de orçamento (budget.ts), agent_runs, auditoria (audit.ts), transcrições
     runtime.ts          createGateway(): o gateway de produção, criado no worker
+  src/github/           ÚNICO lugar que fala com a API do GitHub
+    client.ts           GitHubClient: lista FECHADA de operações (OPERATIONS), ETag, cota e retentativa
+    app-auth.ts         JWT da App e tokens de instalação (pedidos só com as permissões necessárias)
+    repos.ts / sync.ts  descoberta, cadastro (com checagem da proteção da branch padrão) e polling
+  src/cli/repos.ts      cadastro de repositórios por linha de comando (até existir a interface)
   src/db/               pool (com a barreira de testes), migrador, CLI de migração, migrations/NNNN_nome.sql
   src/jobs/             handlers de jobs da fila (heartbeat, execuções presas, retenção)
   src/log/              opções de log (redação de segredos)
@@ -38,12 +43,13 @@ spikes/sdk-permissions/ registro histórico do spike de permissões (RESULTS.md)
 2. **Toda rota é privada.** Rota pública exige `config: { public: true }` **e** entrada em `PUBLIC_ROUTES` (`src/http/app.ts`).
 3. **Nunca afrouxe o request-guard** (allowlist de Host e Origin, Origin obrigatória em método que altera, sem credencial na query) nem a CSP (sem `unsafe-inline`/`unsafe-eval`; nada de `style=` inline nos componentes).
 4. **Migrações:** só arquivos novos `NNNN_nome.sql`; **nunca edite** uma migração já publicada (o checksum acusa). Aplicadas só por `npm run migrate`.
-5. **Auditoria é só de inserção:** `audit_events` só recebe `INSERT` (use `recordAudit`); o banco recusa `UPDATE`, `TRUNCATE` e `DELETE` fora do job de retenção. Não remova o trigger.
-6. **Testes nunca tocam dados reais:** use `createTestDb()`; a barreira em `db/pool.ts` recusa outro banco com `NODE_ENV=test`. Não a contorne.
-7. **Configuração nova** entra em `src/config/config.ts` (validada, mensagem sem o valor) e em `.env.example`. Exceção: configuração da IA fica em `src/agent/config.ts` (regra 1), com as mesmas exigências.
-8. **Segredos nunca em log**, URL ou mensagem de erro. Campos sensíveis novos entram em `REDACT_PATHS`.
-9. **Dependência nova** só com justificativa no PR; versões exatas.
-10. Cores da interface só pelos tokens de `tokens.css`; textos da interface em inglês.
+5. **GitHub só pelo `GitHubClient`**, e só com as operações de `OPERATIONS`. Operação nova = entrada nova na lista, com teste; nunca uma função genérica de requisição. Nenhuma operação de merge, nem de push ou escrita na branch padrão. Tokens de instalação são pedidos com as permissões mínimas do uso. O guardrail falha se `api.github.com` aparecer fora de `server/src/github/`.
+6. **Auditoria é só de inserção:** `audit_events` só recebe `INSERT` (use `recordAudit`); o banco recusa `UPDATE`, `TRUNCATE` e `DELETE` fora do job de retenção. Não remova o trigger.
+7. **Testes nunca tocam dados reais:** use `createTestDb()`; a barreira em `db/pool.ts` recusa outro banco com `NODE_ENV=test`. Não a contorne.
+8. **Configuração nova** entra em `src/config/config.ts` (validada, mensagem sem o valor) e em `.env.example`. Exceções: configuração da IA fica em `src/agent/config.ts` (regra 1) e a da GitHub App em `src/github/config.ts` (chave privada só por arquivo), com as mesmas exigências.
+9. **Segredos nunca em log**, URL ou mensagem de erro. Campos sensíveis novos entram em `REDACT_PATHS`.
+10. **Dependência nova** só com justificativa no PR; versões exatas.
+11. Cores da interface só pelos tokens de `tokens.css`; textos da interface em inglês.
 
 ## Receita de feature
 
@@ -70,6 +76,8 @@ spikes/sdk-permissions/ registro histórico do spike de permissões (RESULTS.md)
 | `npm test` | testes do servidor; com `TEST_ADMIN_DATABASE_URL` roda também os de banco |
 | `npm run test:contract` | testes de contrato do SDK (~13 min, sem API real) |
 | `npm run agent:smoke` | task `diagnostic` contra a API real (precisa de `ANTHROPIC_API_KEY`; teto US$ 0,10) |
+| `npm run github:smoke [-- owner/name]` | lê a App real (instalações, um repositório, ETag/304); precisa de `GITHUB_APP_ID` e da chave |
+| `npm run repos -- list \| discover \| enable owner/name \| disable owner/name` | cadastro de repositórios |
 | `npm run lint` / `npm run format` | Biome |
 | `npm run typecheck` | `tsc` em server e web |
 | `npm run build` | build da interface (`web/dist`) |

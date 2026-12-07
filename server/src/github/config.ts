@@ -1,0 +1,75 @@
+// GitHub App configuration (spec RNF1, RNF3, RNF8; plan 003, RQ-1, RQ-2). Optional, like the
+// Anthropic key: without it the app and the worker start and GitHub sync stays off. A value that
+// is present but invalid stops the process. Messages name the variable, never the value.
+//
+// The private key is read from a file (Docker secret), never from an environment variable, and
+// only by the worker.
+
+import { createPrivateKey, type KeyObject } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { ConfigError } from '../config/config.ts';
+
+export interface GitHubAppConfig {
+  appId: string;
+  /** Parsed private key; the PEM text is not kept. */
+  privateKey: KeyObject;
+}
+
+export interface GitHubConfig {
+  /** Undefined = GitHub sync disabled. */
+  app: GitHubAppConfig | undefined;
+  /** Polling interval of each enabled repository, in seconds (RNF8: 120). */
+  pollSeconds: number;
+}
+
+type Env = Record<string, string | undefined>;
+
+export const DEFAULT_POLL_SECONDS = 120;
+
+export function loadGitHubConfig(
+  env: Env = process.env,
+  readFile: (path: string) => string = (p) => readFileSync(p, 'utf8'),
+): GitHubConfig {
+  const problems: string[] = [];
+  const appId = (env.GITHUB_APP_ID ?? '').trim();
+  const keyFile = (env.GITHUB_APP_PRIVATE_KEY_FILE ?? '').trim();
+
+  let app: GitHubAppConfig | undefined;
+  if (appId || keyFile) {
+    if (!/^\d{1,12}$/.test(appId))
+      problems.push('GITHUB_APP_ID must be the numeric App ID (set it together with GITHUB_APP_PRIVATE_KEY_FILE)');
+    let privateKey: KeyObject | undefined;
+    if (!keyFile) {
+      problems.push('GITHUB_APP_PRIVATE_KEY_FILE is required when GITHUB_APP_ID is set');
+    } else {
+      let pem: string | undefined;
+      try {
+        pem = readFile(keyFile);
+      } catch {
+        problems.push('GITHUB_APP_PRIVATE_KEY_FILE cannot be read');
+      }
+      if (pem !== undefined) {
+        try {
+          privateKey = createPrivateKey(pem);
+          if (privateKey.asymmetricKeyType !== 'rsa') {
+            problems.push('GITHUB_APP_PRIVATE_KEY_FILE must contain the RSA private key downloaded from the App settings');
+          }
+        } catch {
+          problems.push('GITHUB_APP_PRIVATE_KEY_FILE does not contain a valid PEM private key');
+        }
+      }
+    }
+    if (privateKey && problems.length === 0) app = { appId, privateKey };
+  }
+
+  let pollSeconds = DEFAULT_POLL_SECONDS;
+  const rawPoll = env.GITHUB_POLL_SECONDS;
+  if (rawPoll !== undefined && rawPoll.trim() !== '') {
+    const n = Number(rawPoll);
+    if (!Number.isInteger(n) || n < 30 || n > 3600) problems.push('GITHUB_POLL_SECONDS must be an integer between 30 and 3600');
+    else pollSeconds = n;
+  }
+
+  if (problems.length) throw new ConfigError(problems);
+  return { app, pollSeconds };
+}

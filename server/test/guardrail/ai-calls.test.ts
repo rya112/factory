@@ -125,3 +125,17 @@ describe('plan 002 RQ-15: the SDK is called only by the engine, tasks only from 
     assert.deepEqual(unknown, []);
   });
 });
+
+describe('plan 003: the GitHub API is reached only through server/src/github/', () => {
+  const GITHUB_DIR = `server${sep}src${sep}github${sep}`;
+  test('no file outside server/src/github/ names the GitHub API host', () => {
+    const found = serverSources()
+      .filter(({ rel, src }) => !rel.startsWith(GITHUB_DIR) && src.includes('api.github.com'))
+      .map(({ rel }) => rel);
+    assert.deepEqual(found, []);
+  });
+
+  test('positive control: the client itself names it', () => {
+    assert.ok(readFileSync(join(REPO, 'server/src/github/client.ts'), 'utf8').includes('api.github.com'));
+  });
+});
