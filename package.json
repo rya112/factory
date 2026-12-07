@@ -20,7 +20,9 @@
     "build": "npm run build --workspace web",
     "migrate": "npm run migrate --workspace server",
     "start": "npm start --workspace server",
-    "worker": "npm run worker --workspace server"
+    "worker": "npm run worker --workspace server",
+    "test:contract": "npm run test:contract --workspace server",
+    "agent:smoke": "npm run agent:smoke --workspace server"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10"

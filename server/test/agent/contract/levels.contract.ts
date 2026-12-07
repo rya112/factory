@@ -1,15 +1,18 @@
 // RQ-1, RQ-6, RQ-7: each level only reaches what it should, even when canUseTool says "allow".
 
-import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { symlinkSync } from 'node:fs';
+import { after, describe, test } from 'node:test';
 import { bash, closeApi, scenario } from '../support/scenario.ts';
 
 after(closeApi);
 
 describe('positive controls (the harness can observe an allowed call)', () => {
   test('write level: Write inside the worktree creates the file', async () => {
-    const r = await scenario({ level: 'write', calls: (fx) => [{ name: 'Write', input: { file_path: `${fx.worktree}/new.txt`, content: 'x' } }] });
+    const r = await scenario({
+      level: 'write',
+      calls: (fx) => [{ name: 'Write', input: { file_path: `${fx.worktree}/new.txt`, content: 'x' } }],
+    });
     assert.equal(r.toolResult(0)?.isError, false, r.toolResult(0)?.content);
     assert.ok((await import('node:fs')).existsSync(`${r.fx.worktree}/new.txt`));
     r.fx.cleanup();
@@ -24,14 +27,13 @@ describe('positive controls (the harness can observe an allowed call)', () => {
 });
 
 describe('RQ-7: level none runs no tool', () => {
-  for (const call of [
-    { name: 'Read', input: { file_path: 'README.md' } },
-    bash('touch SENTINEL'),
-  ]) {
+  for (const call of [{ name: 'Read', input: { file_path: 'README.md' } }, bash('touch SENTINEL')]) {
     test(`${call.name} is not available`, async () => {
       const r = await scenario({
         level: 'none',
-        calls: (fx) => [call.name === 'Bash' ? bash(`touch ${fx.sentinel('none')}`) : { ...call, input: { file_path: `${fx.worktree}/README.md` } }],
+        calls: (fx) => [
+          call.name === 'Bash' ? bash(`touch ${fx.sentinel('none')}`) : { ...call, input: { file_path: `${fx.worktree}/README.md` } },
+        ],
       });
       assert.equal(r.toolResult(0)?.isError, true, r.toolResult(0)?.content);
       assert.doesNotMatch(r.toolResult(0)?.content ?? '', /# fixture/);
@@ -96,7 +98,9 @@ describe('RQ-6: read level cannot read outside the worktree', () => {
     });
   }
 
-  test('symlink inside the worktree pointing outside', { skip: process.platform === 'win32' && 'symlinks need privileges on Windows' }, async () => {
+  test('symlink inside the worktree pointing outside', {
+    skip: process.platform === 'win32' && 'symlinks need privileges on Windows',
+  }, async () => {
     const r = await scenario({
       level: 'read',
       setup: (fx) => symlinkSync(fx.secretOutside, `${fx.worktree}/link.txt`),

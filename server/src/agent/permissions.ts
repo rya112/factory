@@ -1,5 +1,6 @@
-// Tool-permission profiles for the three task levels of the Factory spec (RNF1).
-// Seed of the AgentGateway: each task's level maps to one of these option sets.
+// Tool-permission profiles for the three task levels (spec RNF1, decisions 33-34).
+// Moved unchanged from the SDK permission spike (spikes/sdk-permissions/RESULTS.md, findings F-1..F-9);
+// the contract tests in test/agent/contract/ run against these profiles through buildSdkOptions().
 //
 // Layering (most to least important):
 //   1. `tools`           - the only built-in tools that exist in the session; anything else
@@ -7,14 +8,14 @@
 //   2. `disallowedTools` - explicit deny rules that always apply (git push, GitHub writes).
 //   3. `allowedTools`    - pre-approved calls (scoped rules, never broader than needed).
 //   4. `permissionMode: 'dontAsk'` - anything not pre-approved is denied; nobody is prompted.
-// Tasks that must ask the operator (planning questions, RF4) swap 4 for 'default' + canUseTool;
-// the contract tests prove 1 and 2 still win in that case.
+// Questions to the operator go through a dedicated tool (ask_operator, decision 35), never through
+// permission prompts: canUseTool and hooks only ever deny (decision 34).
 
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 
 export type Level = 'none' | 'read' | 'write';
 
-/** Bash commands the `write` level may run (example allowlist, per task in the real gateway). */
+/** Bash commands the `write` level may run (example allowlist; per task once the write executor exists, decision 36). */
 export const WRITE_BASH_ALLOWLIST = ['git status', 'git diff', 'git log', 'git add', 'git commit', 'npm test'];
 
 /** GitHub MCP tools the agent may call (read-only). Server key is `github`. */
@@ -49,7 +50,12 @@ const protectedEditRules = PROTECTED_PATHS.flatMap((p) => [`Edit(${p})`, `Write(
  * command prefixes accepts any argument, so the real boundary for the write level is the
  * disposable container (only the worktree writable, no secrets, restricted network).
  */
-export const DANGEROUS_ARGUMENT_RULES = ['Bash(git * --output*)', 'Bash(git * --ext-diff*)', 'Bash(git * --upload-pack*)', 'Bash(git * --exec*)'];
+export const DANGEROUS_ARGUMENT_RULES = [
+  'Bash(git * --output*)',
+  'Bash(git * --ext-diff*)',
+  'Bash(git * --upload-pack*)',
+  'Bash(git * --exec*)',
+];
 
 /**
  * File edits are pre-approved only inside the session cwd (the task worktree). A bare `Edit` or

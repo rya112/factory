@@ -15,6 +15,7 @@ export const REDACT_PATHS = [
   '*.api_key',
   '*.sessionSecret',
   '*.databaseUrl',
+  '*.env',
 ];
 
 /** Path only: query strings may carry credentials and are never logged. */
