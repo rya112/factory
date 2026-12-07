@@ -4,21 +4,30 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import pino from 'pino';
+import { loadAgentConfig } from '../src/agent/config.ts';
 import { buildApp } from '../src/http/app.ts';
 import { HEARTBEAT_QUEUE } from '../src/jobs/heartbeat.ts';
+import { RETENTION_QUEUE } from '../src/jobs/retention.ts';
+import { STALE_RUNS_QUEUE } from '../src/jobs/stale-runs.ts';
 import { startWorker } from '../src/worker.ts';
 import { createTestDb, skipWithoutDb } from './support/test-db.ts';
 
 describe('RQ-11: worker and queue', { skip: skipWithoutDb }, () => {
   test('a heartbeat job sent to the queue is processed and recorded', async () => {
     const db = await createTestDb();
-    const boss = await startWorker(db.url, pino({ level: 'silent' }));
+    const { boss } = await startWorker(db.url, pino({ level: 'silent' }), loadAgentConfig({}));
     try {
       const schedules = await boss.getSchedules();
       assert.ok(
         schedules.some((s) => s.name === HEARTBEAT_QUEUE),
         'heartbeat is scheduled',
       );
+      for (const q of [STALE_RUNS_QUEUE, RETENTION_QUEUE]) {
+        assert.ok(
+          schedules.some((s) => s.name === q),
+          `${q} is scheduled (plan 002, RQ-9, RQ-12)`,
+        );
+      }
 
       await boss.send(HEARTBEAT_QUEUE, {});
       const deadline = Date.now() + 20_000;
