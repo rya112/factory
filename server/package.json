@@ -14,7 +14,9 @@
     "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json",
     "test:contract": "node --test --test-concurrency=1 \"test/agent/contract/*.contract.ts\"",
-    "agent:smoke": "node src/agent/smoke.ts"
+    "agent:smoke": "node src/agent/smoke.ts",
+    "repos": "node src/cli/repos.ts",
+    "github:smoke": "node src/github/smoke.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.336",

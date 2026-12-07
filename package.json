@@ -22,7 +22,9 @@
     "start": "npm start --workspace server",
     "worker": "npm run worker --workspace server",
     "test:contract": "npm run test:contract --workspace server",
-    "agent:smoke": "npm run agent:smoke --workspace server"
+    "agent:smoke": "npm run agent:smoke --workspace server",
+    "repos": "npm run repos --workspace server --",
+    "github:smoke": "npm run github:smoke --workspace server --"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10"
