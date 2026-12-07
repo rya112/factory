@@ -1,7 +1,8 @@
 // The only GitHub API client of the Factory (plan 003, RQ-3, D-1). It exposes a CLOSED list of
 // operations, each with a fixed method and path; there is no generic request function. In this
-// stage every operation is a read, except the token exchange, which GitHub requires as a POST.
-// A test walks OPERATIONS and fails on any other write.
+// stage every operation is a read, except the token exchange and GraphQL, which GitHub requires
+// as POSTs. GraphQL only sends the fixed read queries of GRAPHQL_QUERIES (no mutation). A test
+// walks OPERATIONS and fails on any other write.
 
 import { appJwt, READ_ONLY_PERMISSIONS, TokenCache, type TokenPermissions } from './app-auth.ts';
 import type { GitHubAppConfig } from './config.ts';
@@ -23,6 +24,7 @@ export const OPERATIONS = {
   getBranch: { method: 'GET', path: '/repos/{owner}/{repo}/branches/{branch}', auth: 'installation' },
   getBranchRules: { method: 'GET', path: '/repos/{owner}/{repo}/rules/branches/{branch}', auth: 'installation' },
   listIssues: { method: 'GET', path: '/repos/{owner}/{repo}/issues', auth: 'installation' },
+  graphql: { method: 'POST', path: '/graphql', auth: 'installation' },
 } as const satisfies Record<string, { method: 'GET' | 'POST'; path: string; auth: Auth }>;
 
 export type OperationName = keyof typeof OPERATIONS;
@@ -79,6 +81,54 @@ export interface Issue {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+}
+
+/** State of one issue or PR as seen by the reconciliation; 'gone' = deleted or transferred away. */
+export type ItemState = { state: 'open' | 'closed'; updatedAt: string; closedAt: string | null } | 'gone';
+
+export interface OpenItem {
+  number: number;
+  updatedAt: string;
+}
+
+// --- GraphQL: fixed read-only queries (plan 003, RQ-13) -------------------------------------------
+
+const OPEN_PAGE = 'pageInfo { hasNextPage endCursor } nodes { number updatedAt }';
+
+export const GRAPHQL_QUERIES = {
+  openIssues: `query OpenIssues($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) { items: issues(states: OPEN, first: 100, after: $after) { ${OPEN_PAGE} } }
+}`,
+  openPullRequests: `query OpenPullRequests($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) { items: pullRequests(states: OPEN, first: 100, after: $after) { ${OPEN_PAGE} } }
+}`,
+} as const;
+
+/** Most items checked in one itemStates query. */
+export const ITEM_STATES_BATCH = 50;
+
+/**
+ * Query for the state of specific issues/PRs by number. Built only from validated integers; the
+ * aliases are n<number>. Read-only like the fixed queries.
+ */
+export function itemStatesQuery(numbers: number[]): string {
+  if (numbers.length === 0 || numbers.length > ITEM_STATES_BATCH) throw new Error('itemStatesQuery: 1 to 50 numbers');
+  const fields = numbers.map((n) => {
+    if (!Number.isSafeInteger(n) || n < 1) throw new Error('itemStatesQuery: invalid issue number');
+    return `n${n}: issueOrPullRequest(number: ${n}) { ... on Issue { state updatedAt closedAt repository { databaseId } } ... on PullRequest { state updatedAt closedAt repository { databaseId } } }`;
+  });
+  return `query ItemStates($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    databaseId
+    ${fields.join('\n    ')}
+  }
+}`;
+}
+
+interface GraphQLError {
+  type?: string;
+  path?: (string | number)[];
+  message?: string;
 }
 
 export type Conditional<T> = { status: 304 } | { status: 200; data: T; etag: string | undefined; hasNext: boolean };
@@ -178,7 +228,59 @@ export class GitHubClient {
     return { status: 200, data: r.data as Issue[], etag: r.etag, hasNext: hasNext(r.link) };
   }
 
+  /** Numbers and updatedAt of every open issue or PR (GraphQL, 100 per page). */
+  async listOpenItems(installationId: number, owner: string, repo: string, kind: 'issues' | 'pullRequests'): Promise<OpenItem[]> {
+    const query = kind === 'issues' ? GRAPHQL_QUERIES.openIssues : GRAPHQL_QUERIES.openPullRequests;
+    const out: OpenItem[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < 100; page++) {
+      const data = (await this.#graphql(installationId, query, { owner, name: repo, after })) as {
+        repository: { items: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: OpenItem[] } } | null;
+      };
+      if (!data.repository) throw new GitHubError('graphql', 200, 'repository not found');
+      out.push(...data.repository.items.nodes);
+      if (!data.repository.items.pageInfo.hasNextPage) break;
+      after = data.repository.items.pageInfo.endCursor;
+    }
+    return out;
+  }
+
+  /** Current state of specific issues/PRs. A number that no longer resolves in this repository is 'gone'. */
+  async itemStates(installationId: number, owner: string, repo: string, numbers: number[]): Promise<Map<number, ItemState>> {
+    const out = new Map<number, ItemState>();
+    for (let i = 0; i < numbers.length; i += ITEM_STATES_BATCH) {
+      const batch = numbers.slice(i, i + ITEM_STATES_BATCH);
+      type Node = { state: string; updatedAt: string; closedAt: string | null; repository: { databaseId: number } } | null;
+      const data = (await this.#graphql(installationId, itemStatesQuery(batch), { owner, name: repo }, (e) => {
+        // Deleted or transferred items answer NOT_FOUND on their own alias; anything else is an error.
+        return e.type === 'NOT_FOUND' && e.path?.length === 2 && e.path[0] === 'repository';
+      })) as { repository: ({ databaseId: number } & Record<string, Node | number>) | null };
+      const r = data.repository;
+      if (!r) throw new GitHubError('graphql', 200, 'repository not found');
+      for (const n of batch) {
+        const node = r[`n${n}`] as Node | undefined;
+        if (!node || node.repository.databaseId !== r.databaseId) out.set(n, 'gone');
+        else out.set(n, { state: node.state === 'OPEN' ? 'open' : 'closed', updatedAt: node.updatedAt, closedAt: node.closedAt });
+      }
+    }
+    return out;
+  }
+
   // --- internals ---
+
+  async #graphql(
+    installationId: number,
+    query: string,
+    variables: Record<string, unknown>,
+    tolerated: (e: GraphQLError) => boolean = () => false,
+  ): Promise<unknown> {
+    if (!/^query /.test(query)) throw new Error('only GraphQL queries are allowed');
+    const r = await this.#call('graphql', { installationId, body: { query, variables } });
+    const body = r.data as { data?: unknown; errors?: GraphQLError[] };
+    const errors = (body.errors ?? []).filter((e) => !tolerated(e));
+    if (errors.length) throw new GitHubError('graphql', r.status, (errors[0]?.type ?? errors[0]?.message ?? 'error').slice(0, 200));
+    return body.data;
+  }
 
   async #paginate<T>(op: OperationName, o: { installationId?: number }, pick: (d: unknown) => T[]): Promise<T[]> {
     const out: T[] = [];
@@ -235,7 +337,9 @@ export class GitHubClient {
         ...(o.body !== undefined ? { body: JSON.stringify(o.body) } : {}),
         redirect: 'error',
       });
-      this.rateLimits.record(scope, res.headers, this.#now());
+      // REST and GraphQL have separate quotas; GitHub names the one used in x-ratelimit-resource.
+      const resource = res.headers.get('x-ratelimit-resource');
+      this.rateLimits.record(resource && resource !== 'core' ? `${scope}:${resource}` : scope, res.headers, this.#now());
 
       if (res.status === 304) return { status: 304, data: undefined, etag: o.etag, link: null };
       const text = await res.text();

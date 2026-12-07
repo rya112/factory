@@ -1,7 +1,8 @@
 // Local fake of the subset of the GitHub API the Factory uses (plan 003, section 6). It verifies
 // the App JWT with the public key, issues installation tokens, answers conditional requests with
 // 304 (without spending quota), paginates with Link headers, and can inject failures (429, 403).
-// Any endpoint outside the closed list answers 404.
+// Any endpoint outside the closed list answers 404. GraphQL understands only the fixed queries of
+// the client (open issues, open PRs, item states), with its own quota like the real API.
 
 import { createHash, generateKeyPairSync, type KeyObject, verify } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -16,6 +17,8 @@ export interface FakeIssue {
   user?: { login: string; type: string };
   author_association?: string;
   pull_request?: boolean;
+  /** PR merged (GraphQL state MERGED). */
+  merged?: boolean;
   updated_at: string;
   created_at?: string;
   closed_at?: string | null;
@@ -68,6 +71,7 @@ export interface FakeGitHub {
   /** Permissions requested for each installation token. */
   tokenRequests: { installationId: number; permissions: unknown }[];
   quota: { limit: number; remaining: number };
+  graphqlQuota: { limit: number; remaining: number };
   /** Next responses to force, in order (consumed one per request). */
   inject(...responses: Injected[]): void;
   repo(owner: string, name: string): FakeRepo;
@@ -131,6 +135,7 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
   const calls: RecordedCall[] = [];
   const tokenRequests: FakeGitHub['tokenRequests'] = [];
   const quota = { limit: 5000, remaining: 5000 };
+  const graphqlQuota = { limit: 5000, remaining: 5000 };
   let tokenSeq = 0;
   let base = '';
 
@@ -153,13 +158,16 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
     const ifNoneMatch = req.headers['if-none-match'] as string | undefined;
     const record = (status: number) => calls.push({ method: req.method ?? '', path, query, authorization: auth, ifNoneMatch, status });
 
+    const isGraphql = path === '/graphql';
     const send = (status: number, body: unknown, headers: Record<string, string> = {}, spendQuota = true) => {
-      if (spendQuota && status !== 304) quota.remaining = Math.max(0, quota.remaining - 1);
+      const q = isGraphql ? graphqlQuota : quota;
+      if (spendQuota && status !== 304) q.remaining = Math.max(0, q.remaining - 1);
       record(status);
       res.writeHead(status, {
         'content-type': 'application/json',
-        'x-ratelimit-limit': String(quota.limit),
-        'x-ratelimit-remaining': String(quota.remaining),
+        'x-ratelimit-limit': String(q.limit),
+        'x-ratelimit-remaining': String(q.remaining),
+        'x-ratelimit-resource': isGraphql ? 'graphql' : 'core',
         'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 3600),
         ...headers,
       });
@@ -216,6 +224,52 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
       return send(200, { total_count: inst.repos.length, repositories: slice }, headers);
     }
 
+    if (isGraphql && req.method === 'POST') {
+      const { query: q, variables: v } = JSON.parse(bodyText) as { query: string; variables: Record<string, unknown> };
+      if (!/^query /.test(q)) return send(200, { errors: [{ type: 'FORBIDDEN', message: 'fake: only queries' }] });
+      const found = findRepo(String(v.owner), String(v.name));
+      if (!found || found.inst.id !== inst.id) {
+        return send(200, { data: { repository: null }, errors: [{ type: 'NOT_FOUND', path: ['repository'] }] });
+      }
+      const r = found.r;
+      const issues = r.issues ?? [];
+      if (/items: (issues|pullRequests)\(states: OPEN/.test(q)) {
+        const wantPrs = q.includes('items: pullRequests');
+        const open = issues
+          .filter((i) => (i.state ?? 'open') === 'open' && !!i.pull_request === wantPrs)
+          .sort((a, b) => a.number - b.number);
+        const start = v.after ? Number(v.after) : 0;
+        const slice = open.slice(start, start + 100);
+        const end = start + slice.length;
+        return send(200, {
+          data: {
+            repository: {
+              items: {
+                pageInfo: { hasNextPage: end < open.length, endCursor: String(end) },
+                nodes: slice.map((i) => ({ number: i.number, updatedAt: i.updated_at })),
+              },
+            },
+          },
+        });
+      }
+      if (q.startsWith('query ItemStates')) {
+        const repository: Record<string, unknown> = { databaseId: r.id };
+        const errors: unknown[] = [];
+        for (const m of q.matchAll(/n(\d+): issueOrPullRequest\(number: (\d+)\)/g)) {
+          const i = issues.find((x) => x.number === Number(m[2]));
+          if (!i) {
+            repository[`n${m[1]}`] = null;
+            errors.push({ type: 'NOT_FOUND', path: ['repository', `n${m[1]}`], message: 'not found' });
+            continue;
+          }
+          const state = (i.state ?? 'open') === 'open' ? 'OPEN' : i.merged ? 'MERGED' : 'CLOSED';
+          repository[`n${m[1]}`] = { state, updatedAt: i.updated_at, closedAt: i.closed_at ?? null, repository: { databaseId: r.id } };
+        }
+        return send(200, { data: { repository }, ...(errors.length ? { errors } : {}) });
+      }
+      return send(200, { errors: [{ type: 'UNKNOWN', message: 'fake: query outside the fixed list' }] });
+    }
+
     const rm = /^\/repos\/([^/]+)\/([^/]+)(\/.*)?$/.exec(path);
     if (rm && req.method === 'GET') {
       const found = findRepo(decodeURIComponent(rm[1] as string), decodeURIComponent(rm[2] as string));
@@ -254,6 +308,7 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
     calls,
     tokenRequests,
     quota,
+    graphqlQuota,
     inject: (...r) => injected.push(...r),
     repo(owner, name) {
       const f = findRepo(owner, name);

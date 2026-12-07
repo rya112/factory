@@ -2,10 +2,10 @@
 
 import assert from 'node:assert/strict';
 import { verify } from 'node:crypto';
-import { after, before, describe, test } from 'node:test';
+import { after, afterEach, before, describe, test } from 'node:test';
 import { appJwt, READ_ONLY_PERMISSIONS, TOKEN_REFRESH_MARGIN_MS } from '../../src/github/app-auth.ts';
-import { GitHubClient, GitHubError, OPERATIONS } from '../../src/github/client.ts';
-import { MAX_RETRIES } from '../../src/github/rate-limit.ts';
+import { GitHubClient, GitHubError, GRAPHQL_QUERIES, itemStatesQuery, OPERATIONS } from '../../src/github/client.ts';
+import { MAX_RETRIES, quotaBelowReserve } from '../../src/github/rate-limit.ts';
 import { type FakeGitHub, type FakeIssue, startFakeGitHub, testKeys } from './support/fake-github.ts';
 
 function issues(n: number, start = Date.parse('2026-12-01T00:00:00Z')): FakeIssue[] {
@@ -90,11 +90,23 @@ describe('GitHub client', () => {
   });
 
   describe('RQ-3: closed list of operations', () => {
-    test('every operation is a GET, except the token exchange', () => {
+    test('every operation is a GET, except the token exchange and read-only GraphQL', () => {
       const writes = Object.entries(OPERATIONS)
         .filter(([, d]) => d.method !== 'GET')
         .map(([n]) => n);
-      assert.deepEqual(writes, ['createInstallationToken']);
+      assert.deepEqual(writes, ['createInstallationToken', 'graphql']);
+    });
+
+    test('GraphQL sends only fixed queries, never a mutation or subscription', () => {
+      const all = [...Object.values(GRAPHQL_QUERIES), itemStatesQuery([1, 2, 99])];
+      for (const q of all) {
+        assert.match(q, /^query \w+\(/);
+        assert.doesNotMatch(q, /\b(mutation|subscription)\b/i);
+      }
+      assert.throws(() => itemStatesQuery([1.5]));
+      assert.throws(() => itemStatesQuery([0]));
+      assert.throws(() => itemStatesQuery([]));
+      assert.throws(() => itemStatesQuery(Array.from({ length: 51 }, (_, i) => i + 1)));
     });
 
     test('the client has no generic request method', () => {
@@ -103,9 +115,11 @@ describe('GitHub client', () => {
         'getBranch',
         'getBranchRules',
         'getRepository',
+        'itemStates',
         'listInstallationRepos',
         'listInstallations',
         'listIssues',
+        'listOpenItems',
       ]);
     });
 
@@ -161,6 +175,61 @@ describe('GitHub client', () => {
         ['acme/api', 'acme/web'],
       );
       assert.equal(c.rateLimits.get('installation:11')?.limit, 5000);
+    });
+  });
+
+  describe('RQ-13: GraphQL reads', () => {
+    afterEach(() => {
+      gh.repo('acme', 'api').issues = issues(250);
+      gh.graphqlQuota.remaining = gh.graphqlQuota.limit;
+    });
+
+    test('open issues and PRs are listed separately, across pages', async () => {
+      const api = gh.repo('acme', 'api');
+      api.issues = [
+        ...Array.from({ length: 130 }, (_, i) => ({ number: i + 1, title: `i${i + 1}`, updated_at: '2026-12-01T00:00:00Z' })),
+        { number: 500, title: 'pr', pull_request: true, updated_at: '2026-12-01T00:00:00Z' },
+        { number: 501, title: 'closed', state: 'closed' as const, updated_at: '2026-12-01T00:00:00Z' },
+      ];
+      const c = client();
+      const issues = await c.listOpenItems(11, 'acme', 'api', 'issues');
+      assert.equal(issues.length, 130);
+      assert.deepEqual(
+        (await c.listOpenItems(11, 'acme', 'api', 'pullRequests')).map((i) => i.number),
+        [500],
+      );
+      assert.equal(gh.calls.filter((x) => x.path === '/graphql').length, 3);
+    });
+
+    test('item states: closed, merged, open and gone (deleted or transferred)', async () => {
+      const api = gh.repo('acme', 'api');
+      api.issues = [
+        { number: 1, title: 'a', state: 'closed', closed_at: '2026-12-02T00:00:00Z', updated_at: '2026-12-02T00:00:00Z' },
+        { number: 2, title: 'b', pull_request: true, state: 'closed', merged: true, updated_at: '2026-12-02T00:00:00Z' },
+        { number: 3, title: 'c', updated_at: '2026-12-02T00:00:00Z' },
+      ];
+      const states = await client().itemStates(11, 'acme', 'api', [1, 2, 3, 4]);
+      assert.deepEqual(states.get(1), { state: 'closed', updatedAt: '2026-12-02T00:00:00Z', closedAt: '2026-12-02T00:00:00Z' });
+      assert.equal((states.get(2) as { state: string }).state, 'closed');
+      assert.equal((states.get(3) as { state: string }).state, 'open');
+      assert.equal(states.get(4), 'gone');
+    });
+
+    test('a repository the installation cannot see is an error, never "everything gone"', async () => {
+      await assert.rejects(client().itemStates(11, 'acme', 'nope', [1]), GitHubError);
+    });
+
+    test('GraphQL quota is tracked apart from REST, and both count for the reserve', async () => {
+      const c = client();
+      await c.getRepository(11, 'acme', 'api');
+      await c.listOpenItems(11, 'acme', 'api', 'issues');
+      assert.ok(c.rateLimits.get('installation:11'));
+      assert.ok(c.rateLimits.get('installation:11:graphql'));
+      assert.equal(quotaBelowReserve(c.rateLimits, 11), false);
+      gh.graphqlQuota.remaining = 400; // 8% of 5000
+      await c.listOpenItems(11, 'acme', 'api', 'issues');
+      assert.equal(quotaBelowReserve(c.rateLimits, 11), true);
+      assert.equal(c.rateLimits.get('installation:11')?.remaining !== undefined, true);
     });
   });
 

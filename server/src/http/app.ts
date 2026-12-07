@@ -10,17 +10,21 @@ import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Config } from '../config/config.ts';
 import type { Pool } from '../db/pool.ts';
+import type { GitHubWebhookConfig } from '../github/config.ts';
 import { loggerOptions } from '../log/redaction.ts';
+import { registerGitHubWebhook } from './routes/github-webhook.ts';
 import { registerHealth } from './routes/health.ts';
 import { inlineScripts, registerSecurityHeaders, scriptHash } from './security/headers.ts';
-import { registerRequestGuard } from './security/request-guard.ts';
+import { registerRequestGuard, SIGNED_WEBHOOK_PATH } from './security/request-guard.ts';
 
 /** "METHOD url" of every route allowed to set config.public. HEAD mirrors of GET are implied. */
-export const PUBLIC_ROUTES = new Set(['GET /healthz', 'GET /*']);
+export const PUBLIC_ROUTES = new Set(['GET /healthz', 'GET /*', `POST ${SIGNED_WEBHOOK_PATH}`]);
 
 export interface BuildOptions {
   config: Config;
   pool: Pool;
+  /** GitHub webhook secret; undefined = the webhook route is not registered (plan 003, RQ-11). */
+  githubWebhook?: GitHubWebhookConfig | undefined;
   /** Overrides the logger (tests capture log lines through a stream). */
   logger?: FastifyServerOptions['logger'];
 }
@@ -48,6 +52,9 @@ export async function buildApp(opts: BuildOptions): Promise<BuiltApp> {
 
   const publics: string[] = [];
   app.addHook('onRoute', (route) => {
+    if (route.config?.signedWebhook === true && !(route.url === SIGNED_WEBHOOK_PATH && [route.method].flat().every((m) => m === 'POST'))) {
+      throw new Error(`signedWebhook is only allowed on POST ${SIGNED_WEBHOOK_PATH} (got ${String(route.method)} ${route.url})`);
+    }
     if (route.config?.public === true) {
       for (const m of [route.method].flat()) publics.push(`${m} ${route.url}`);
     }
@@ -64,6 +71,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuiltApp> {
   // After the guard: refused requests never consume the budget. In-memory store (single instance).
   await app.register(fastifyRateLimit, { global: true, max: RATE_LIMIT_PER_MINUTE, timeWindow: '1 minute' });
   registerHealth(app, pool);
+  if (opts.githubWebhook) await registerGitHubWebhook(app, pool, opts.githubWebhook);
 
   // Unknown API paths are private like everything else (401 before 404).
   app.all('/api/*', async (_req, reply) => reply.code(404).send({ error: 'not_found' }));

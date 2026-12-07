@@ -27,6 +27,8 @@ server/                 API (Fastify) + worker (pg-boss) + migrações. TypeScri
     client.ts           GitHubClient: lista FECHADA de operações (OPERATIONS), ETag, cota e retentativa
     app-auth.ts         JWT da App e tokens de instalação (pedidos só com as permissões necessárias)
     repos.ts / sync.ts  descoberta, cadastro (com checagem da proteção da branch padrão) e polling
+    webhook.ts          webhook opcional: HMAC, só metadados gravados; o worker transforma entregas em polling/descoberta
+    reconcile.ts        reconciliação de hora em hora (GraphQL de leitura) e reserva de cota de 10%
   src/cli/repos.ts      cadastro de repositórios por linha de comando (até existir a interface)
   src/db/               pool (com a barreira de testes), migrador, CLI de migração, migrations/NNNN_nome.sql
   src/jobs/             handlers de jobs da fila (heartbeat, execuções presas, retenção)
@@ -41,9 +43,9 @@ spikes/sdk-permissions/ registro histórico do spike de permissões (RESULTS.md)
 
 1. **Nenhuma chamada de IA fora de `server/src/agent/`**: tudo passa por `AgentGateway.run()` com uma task do catálogo. Só `engine/sdk-engine.ts` importa valores do SDK; `ANTHROPIC_API_KEY` só é lida em `agent/config.ts`. O teste `test/guardrail/ai-calls.test.ts` falha se isso mudar.
 2. **Toda rota é privada.** Rota pública exige `config: { public: true }` **e** entrada em `PUBLIC_ROUTES` (`src/http/app.ts`).
-3. **Nunca afrouxe o request-guard** (allowlist de Host e Origin, Origin obrigatória em método que altera, sem credencial na query) nem a CSP (sem `unsafe-inline`/`unsafe-eval`; nada de `style=` inline nos componentes).
+3. **Nunca afrouxe o request-guard** (allowlist de Host e Origin, Origin obrigatória em método que altera, sem credencial na query; a única exceção é `POST /webhooks/github`, autenticada por HMAC, e `buildApp` recusa `signedWebhook` em qualquer outra rota) nem a CSP (sem `unsafe-inline`/`unsafe-eval`; nada de `style=` inline nos componentes).
 4. **Migrações:** só arquivos novos `NNNN_nome.sql`; **nunca edite** uma migração já publicada (o checksum acusa). Aplicadas só por `npm run migrate`.
-5. **GitHub só pelo `GitHubClient`**, e só com as operações de `OPERATIONS`. Operação nova = entrada nova na lista, com teste; nunca uma função genérica de requisição. Nenhuma operação de merge, nem de push ou escrita na branch padrão. Tokens de instalação são pedidos com as permissões mínimas do uso. O guardrail falha se `api.github.com` aparecer fora de `server/src/github/`.
+5. **GitHub só pelo `GitHubClient`**, e só com as operações de `OPERATIONS`. Operação nova = entrada nova na lista, com teste; nunca uma função genérica de requisição. GraphQL só com as consultas fixas de leitura do cliente (nada de `mutation`). Nenhuma operação de merge, nem de push ou escrita na branch padrão. Tokens de instalação são pedidos com as permissões mínimas do uso. O guardrail falha se `api.github.com` aparecer fora de `server/src/github/`.
 6. **Auditoria é só de inserção:** `audit_events` só recebe `INSERT` (use `recordAudit`); o banco recusa `UPDATE`, `TRUNCATE` e `DELETE` fora do job de retenção. Não remova o trigger.
 7. **Testes nunca tocam dados reais:** use `createTestDb()`; a barreira em `db/pool.ts` recusa outro banco com `NODE_ENV=test`. Não a contorne.
 8. **Configuração nova** entra em `src/config/config.ts` (validada, mensagem sem o valor) e em `.env.example`. Exceções: configuração da IA fica em `src/agent/config.ts` (regra 1) e a da GitHub App em `src/github/config.ts` (chave privada só por arquivo), com as mesmas exigências.

@@ -76,6 +76,23 @@ O Factory usa uma **GitHub App** própria (sua), nunca um token pessoal. Nesta e
    ```
    Para parar de sincronizar um repositório: `... repos.ts disable seu-usuario/seu-repositorio`.
 
+Além do polling a cada 2 minutos, o Factory faz uma **reconciliação de hora em hora**: confere as issues e PRs abertos e corrige o que escapou (issue fechada, apagada ou transferida). Quando a cota da API de uma instalação fica abaixo de 10%, a reconciliação espera; o polling continua, porque resposta sem mudança não gasta cota.
+
+#### Webhook (opcional)
+
+Só vale a pena se o GitHub conseguir chegar ao Factory por um endereço **HTTPS público** (por exemplo, um túnel). Com o Factory só em `localhost`, deixe desligado: o polling já basta, o webhook só faz as novidades chegarem antes.
+
+1. Gere um segredo (mínimo de 20 caracteres) e coloque no `.env`:
+   ```
+   GITHUB_WEBHOOK_SECRET=...
+   ```
+   Para gerar: `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`.
+2. Acrescente o endereço público em `ALLOWED_HOSTS` (ex.: `localhost:8080,factory.seu-dominio.com`). `ALLOWED_ORIGINS` não muda: o GitHub não envia Origin.
+3. Na página da App, em **Webhook**: marque **Active**, **Webhook URL** = `https://factory.seu-dominio.com/webhooks/github`, **Secret** = o mesmo valor do passo 1. Em **Subscribe to events**, marque `Issues`, `Issue comment`, `Label`, `Milestone`, `Pull request`, `Pull request review` e `Repository`.
+4. `docker compose up -d`. Em **Advanced → Recent Deliveries**, na página da App, as entregas devem aparecer com resposta `202`.
+
+O Factory confere a assinatura (`X-Hub-Signature-256`) antes de gravar qualquer coisa, ignora entregas repetidas e guarda só o tipo do evento e os ids, nunca o conteúdo.
+
 ### Problemas comuns
 
 | Sintoma | Causa provável | O que fazer |
@@ -89,6 +106,9 @@ O Factory usa uma **GitHub App** própria (sua), nunca um token pessoal. Nesta e
 | `GITHUB_APP_PRIVATE_KEY_FILE cannot be read` | Chave fora de `secrets/` ou sem permissão de leitura | Confira o passo 4 de "Conectar o GitHub" |
 | `repos: ... is not reachable by the GitHub App` | A App não está instalada nesse repositório | Passo 6: inclua o repositório na instalação |
 | `WARNING: the default branch ... does not require pull requests` | Branch padrão sem regra de PR | Passo 7 |
+| Entregas do webhook com `401 invalid_signature` | Segredo diferente na App e no `.env` | Use o mesmo valor nos dois e rode `docker compose up -d` |
+| Entregas do webhook com `421` | Endereço público fora de `ALLOWED_HOSTS` | Passo 2 de "Webhook" |
+| `github reconcile deferred` nos logs | Cota da API da instalação abaixo de 10% | Nada: a reconciliação volta sozinha quando a cota renova (no máximo 1 hora) |
 | `Resource not accessible by integration` nos logs | Falta uma permissão da App | Confira o passo 1; depois de mudar permissões, aceite a atualização em **Settings → Applications** |
 
 ## Desenvolvimento

@@ -12,7 +12,20 @@ import { createPool } from './db/pool.ts';
 import { assertDatabaseAllowed } from './db/test-barrier.ts';
 import { GitHubClient } from './github/client.ts';
 import { type GitHubConfig, loadGitHubConfig } from './github/config.ts';
-import { GITHUB_DISCOVER_CRON, GITHUB_DISCOVER_QUEUE, GITHUB_POLL_CRON, GITHUB_POLL_QUEUE, runDiscover, runPoll } from './jobs/github.ts';
+import {
+  GITHUB_DISCOVER_CRON,
+  GITHUB_DISCOVER_QUEUE,
+  GITHUB_POLL_CRON,
+  GITHUB_POLL_QUEUE,
+  GITHUB_RECONCILE_CRON,
+  GITHUB_RECONCILE_QUEUE,
+  GITHUB_WEBHOOK_CRON,
+  GITHUB_WEBHOOK_QUEUE,
+  runDiscover,
+  runPoll,
+  runReconcile,
+  runWebhookDeliveries,
+} from './jobs/github.ts';
 import { HEARTBEAT_CRON, HEARTBEAT_QUEUE, runHeartbeat } from './jobs/heartbeat.ts';
 import { RETENTION_CRON, RETENTION_QUEUE, runRetention } from './jobs/retention.ts';
 import { markStaleRuns, STALE_RUNS_CRON, STALE_RUNS_QUEUE } from './jobs/stale-runs.ts';
@@ -78,6 +91,12 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, opts: W
     await boss.createQueue(GITHUB_POLL_QUEUE, { policy: 'singleton' });
     await boss.schedule(GITHUB_POLL_QUEUE, GITHUB_POLL_CRON);
     await boss.work(GITHUB_POLL_QUEUE, () => runPoll(pool, client, githubConfig.pollSeconds, log));
+    await boss.createQueue(GITHUB_WEBHOOK_QUEUE, { policy: 'singleton' });
+    await boss.schedule(GITHUB_WEBHOOK_QUEUE, GITHUB_WEBHOOK_CRON);
+    await boss.work(GITHUB_WEBHOOK_QUEUE, () => runWebhookDeliveries(pool, client, log));
+    await boss.createQueue(GITHUB_RECONCILE_QUEUE, { policy: 'singleton' });
+    await boss.schedule(GITHUB_RECONCILE_QUEUE, GITHUB_RECONCILE_CRON);
+    await boss.work(GITHUB_RECONCILE_QUEUE, () => runReconcile(pool, client, log));
   }
 
   boss.once('stopped', () => void pool.end());
