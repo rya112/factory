@@ -2,7 +2,7 @@
 // the App JWT with the public key, issues installation tokens, answers conditional requests with
 // 304 (without spending quota), paginates with Link headers, and can inject failures (429, 403).
 // Any endpoint outside the closed list answers 404. GraphQL understands only the fixed queries of
-// the client (open issues, open PRs, item states), with its own quota like the real API.
+// the client (open issues, open PRs, item states, issue blocking), with its own quota like the real API.
 // Issue writes (comments, labels) need a token with issues: write, and the installation must have
 // granted that permission (plan 004, RQ-1).
 
@@ -20,6 +20,10 @@ export interface FakeIssue {
   author_association?: string;
   locked?: boolean;
   pull_request?: boolean;
+  /** Open issues blocking this one (native dependencies, GraphQL issueDependenciesSummary.blockedBy). */
+  openBlockers?: number;
+  /** Sub-issues (GraphQL subIssuesSummary). */
+  subIssues?: { total: number; completed: number };
   /** PR merged (GraphQL state MERGED). */
   merged?: boolean;
   updated_at: string;
@@ -61,6 +65,8 @@ export interface FakeRepo {
   size?: number;
   issues?: FakeIssue[];
   labels?: FakeLabel[];
+  /** GraphQL fields this API knows (default: both): simulates an API without the feature. */
+  blockingFields?: { dependencies: boolean; subIssues: boolean };
 }
 
 export interface FakeInstallation {
@@ -317,6 +323,32 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
               items: {
                 pageInfo: { hasNextPage: end < open.length, endCursor: String(end) },
                 nodes: slice.map((i) => ({ number: i.number, updatedAt: i.updated_at })),
+              },
+            },
+          },
+        });
+      }
+      if (/blocks: issues\(states: OPEN/.test(q)) {
+        const fields = r.blockingFields ?? { dependencies: true, subIssues: true };
+        const missing =
+          (q.includes('issueDependenciesSummary') && !fields.dependencies) || (q.includes('subIssuesSummary') && !fields.subIssues);
+        if (missing) {
+          return send(200, { errors: [{ message: "Field doesn't exist on type 'Issue'", extensions: { code: 'undefinedField' } }] });
+        }
+        const open = issues.filter((i) => (i.state ?? 'open') === 'open' && !i.pull_request).sort((a, b) => a.number - b.number);
+        const start = v.after ? Number(v.after) : 0;
+        const slice = open.slice(start, start + 100);
+        const end = start + slice.length;
+        return send(200, {
+          data: {
+            repository: {
+              blocks: {
+                pageInfo: { hasNextPage: end < open.length, endCursor: String(end) },
+                nodes: slice.map((i) => ({
+                  number: i.number,
+                  subIssuesSummary: i.subIssues ?? { total: 0, completed: 0 },
+                  ...(q.includes('issueDependenciesSummary') ? { issueDependenciesSummary: { blockedBy: i.openBlockers ?? 0 } } : {}),
+                })),
               },
             },
           },

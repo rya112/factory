@@ -125,6 +125,33 @@ docker compose run --rm worker node server/src/cli/issues.ts unmark-sensitive se
 
 Se alguém mudar os rótulos `factory:*` direto no GitHub, o Factory segue o GitHub, com uma exceção: `factory:ready` colocado por outra pessoa não vale como portão 1.
 
+### Priorização diária
+
+Todo dia, a partir das **06:00** no fuso do `.env` (`TZ`), o worker ordena as issues abertas de cada repositório ligado (menos as rejeitadas). Não usa IA: a pontuação vai de 0 a 100 e é a soma de cinco critérios, cada um com o motivo gravado:
+
+| Critério | Pontos | De onde vem |
+|---|---|---|
+| Severidade / tipo | até 30 | rótulos, issue type e a triagem (bug crítico 30, segurança 30, feature 12...) |
+| Impacto | até 25 | reações e comentários |
+| Idade | até 15 | dias aberta (15 a partir de 180 dias) |
+| Risco | até 15 | sensibilidade e áreas do código |
+| Esforço (inverso) | até 15 | estimativa da triagem (P 15, M 9, G 3; sem triagem, 8) |
+
+A faixa vira rótulo no GitHub, **só quando muda**: `factory:p0` (80 ou mais), `factory:p1` (60+), `factory:p2` (35+) e `factory:p3`. Issues **bloqueadas** (por dependência nativa aberta, ou com sub-issues abertas) ficam fora da ordem e mantêm o rótulo que tinham. A priorização nunca muda o estado de uma issue.
+
+Uma issue parada há mais tempo que o limite da faixa (P0 2 dias, P1 7, P2 30, P3 90) gera um alerta no log do worker.
+
+```bash
+docker compose run --rm worker node server/src/cli/issues.ts prioritize seu-usuario/seu-repositorio   # agora, fora do horário
+docker compose run --rm worker node server/src/cli/issues.ts queue seu-usuario/seu-repositorio        # a fila, com o motivo de cada critério
+```
+
+Para só **sugerir** a ordem, sem mexer nos rótulos, desligue a reordenação automática; depois, aplique quando quiser com `--confirm`:
+```bash
+docker compose run --rm worker node server/src/cli/repos.ts set seu-usuario/seu-repositorio auto-reorder off
+docker compose run --rm worker node server/src/cli/issues.ts prioritize seu-usuario/seu-repositorio --confirm
+```
+
 ### Problemas comuns
 
 | Sintoma | Causa provável | O que fazer |

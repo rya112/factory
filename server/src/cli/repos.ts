@@ -3,16 +3,19 @@
 //   npm run repos -- discover
 //   npm run repos -- enable owner/name
 //   npm run repos -- disable owner/name
+//   npm run repos -- set owner/name auto-reorder on|off
 // In Docker: docker compose run --rm worker node server/src/cli/repos.ts enable owner/name
 
+import { recordAudit } from '../agent/audit.ts';
 import { loadConfig } from '../config/config.ts';
 import { assertSchemaCurrent } from '../db/migrator.ts';
 import { createPool, type Pool } from '../db/pool.ts';
 import { GitHubClient } from '../github/client.ts';
 import { loadGitHubConfig } from '../github/config.ts';
-import { disableRepository, discover, enableRepository, listRepositories, RepositoryError } from '../github/repos.ts';
+import { disableRepository, discover, enableRepository, findRepository, listRepositories, RepositoryError } from '../github/repos.ts';
+import { setAutoReorder } from '../workflow/priority.ts';
 
-const USAGE = 'usage: repos list | discover | enable <owner/name> | disable <owner/name>';
+const USAGE = 'usage: repos list | discover | enable <owner/name> | disable <owner/name> | set <owner/name> auto-reorder on|off';
 
 function client(): GitHubClient {
   const { app } = loadGitHubConfig();
@@ -20,7 +23,7 @@ function client(): GitHubClient {
   return new GitHubClient({ app });
 }
 
-async function run(pool: Pool, [cmd, arg]: string[]): Promise<void> {
+async function run(pool: Pool, [cmd, arg, ...rest]: string[]): Promise<void> {
   switch (cmd) {
     case 'list': {
       const rows = await listRepositories(pool);
@@ -55,6 +58,22 @@ async function run(pool: Pool, [cmd, arg]: string[]): Promise<void> {
     case 'disable': {
       if (!arg) throw new RepositoryError(USAGE);
       console.log(`disabled ${await disableRepository(pool, arg)}`);
+      return;
+    }
+    case 'set': {
+      const [key, value] = rest;
+      if (!arg || key !== 'auto-reorder' || (value !== 'on' && value !== 'off')) throw new RepositoryError(USAGE);
+      const repo = await findRepository(pool, arg);
+      await setAutoReorder(pool, repo.id, value === 'on');
+      await recordAudit(pool, {
+        actor: 'operator',
+        action: 'repository.settings_changed',
+        repo: `${repo.owner}/${repo.name}`,
+        details: { autoReorder: value === 'on' },
+      });
+      console.log(
+        `${repo.owner}/${repo.name}: automatic reordering ${value}${value === 'off' ? ' (the daily run only suggests; apply with: issues prioritize owner/name --confirm)' : ''}`,
+      );
       return;
     }
     default:

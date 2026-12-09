@@ -53,7 +53,7 @@ describe('GitHub reconciliation', { skip: skipWithoutDb }, () => {
       },
     ]);
     client = new GitHubClient({ app: { appId: gh.appId, privateKey: gh.privateKey }, baseUrl: gh.url, sleep: async () => {} });
-    await db.pool.query('TRUNCATE github_issues, repositories, github_installations RESTART IDENTITY CASCADE');
+    await db.pool.query('TRUNCATE issue_workflow, github_issues, repositories, github_installations RESTART IDENTITY CASCADE');
     await discover(db.pool, client);
     await enableRepository(db.pool, client, 'acme/api');
     await pollRepository(db.pool, client, await findRepository(db.pool, 'acme/api'));
@@ -141,6 +141,23 @@ describe('GitHub reconciliation', { skip: skipWithoutDb }, () => {
     assert.match(repo.last_reconcile_error, /502/);
     assert.doesNotMatch(repo.last_reconcile_error, /ghs_0/);
     assert.equal((await rows()).length, 5);
+  });
+
+  test('#15: an issue gone from GitHub takes its workflow state with it, recorded in the audit first', async () => {
+    const repo = await findRepository(db.pool, 'acme/api');
+    await db.pool.query(
+      `INSERT INTO issue_workflow (repository_id, number, state, sensitive, priority_band) VALUES ($1, 3, 'needs_info', true, 'p1')`,
+      [repo.id],
+    );
+    const api = gh.repo('acme', 'api');
+    api.issues = (api.issues ?? []).filter((i) => i.number !== 3);
+    const before = (await db.pool.query('SELECT coalesce(max(id), 0) AS id FROM audit_events')).rows[0].id;
+    assert.equal((await reconcileRepository(db.pool, client, repo)).removed, 1);
+    assert.equal((await db.pool.query('SELECT count(*)::int AS n FROM issue_workflow WHERE number = 3')).rows[0].n, 0);
+    const audit = (
+      await db.pool.query("SELECT subject, details FROM audit_events WHERE id > $1 AND action = 'workflow.issue_gone'", [before])
+    ).rows;
+    assert.deepEqual(audit, [{ subject: '#3', details: { state: 'needs_info', sensitive: true, priorityBand: 'p1' } }]);
   });
 
   test('RQ-14: below 10% of the quota the reconciliation waits, polling goes on', async () => {
