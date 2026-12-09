@@ -119,6 +119,7 @@ export class AgentGateway<C extends Catalog = typeof TASKS> {
           systemPrompt: prompt.system,
           userPrompt: prompt.user,
           maxTurns: task.maxTurns,
+          ...(task.effort ? { effort: task.effort } : {}),
           maxBudgetUsd: task.ceilingUsd * SAFETY_CEILING_FACTOR,
           outputSchema: task.outputSchema,
           ...(input.workdir ? { cwd: input.workdir } : {}),

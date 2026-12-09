@@ -3,6 +3,8 @@
 
 import type { Level } from '../permissions.ts';
 
+export type Effort = 'low' | 'medium' | 'high';
+
 export interface EngineRequest {
   level: Level;
   model: string;
@@ -12,6 +14,8 @@ export interface EngineRequest {
   /** SDK hard stop for this run (decision 37: 2x the task ceiling). */
   maxBudgetUsd: number;
   outputSchema: Record<string, unknown>;
+  /** Reasoning effort of the task (cost lever; undefined = the model default). */
+  effort?: Effort;
   /** Working directory (read level: the repository checkout). Undefined = a new empty directory. */
   cwd?: string;
   /** Wall-clock limit; the run is aborted after it. */

@@ -121,6 +121,8 @@ export interface Issue {
   user: { login: string; type: string } | null;
   author_association: string;
   pull_request?: unknown;
+  /** Conversation locked: the Factory does not write there. */
+  locked?: boolean;
   /** Native issue type (Bug/Feature/Task...), when the repository uses them. */
   type?: { name: string } | null;
   reactions?: { total_count: number };

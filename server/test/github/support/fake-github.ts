@@ -18,6 +18,7 @@ export interface FakeIssue {
   labels?: string[];
   user?: { login: string; type: string };
   author_association?: string;
+  locked?: boolean;
   pull_request?: boolean;
   /** PR merged (GraphQL state MERGED). */
   merged?: boolean;
@@ -33,6 +34,7 @@ export interface FakeComment {
   id?: number;
   body: string;
   user?: { login: string; type: string };
+  author_association?: string;
   created_at?: string;
 }
 
@@ -134,6 +136,7 @@ function issueJson(repo: FakeRepo, i: FakeIssue) {
     labels: (i.labels ?? []).map((name) => ({ name })),
     type: i.type ? { name: i.type } : null,
     reactions: { total_count: i.reactions ?? 0 },
+    locked: i.locked ?? false,
     comments: (i.comments ?? []).length,
     user: i.user ?? { login: 'alice', type: 'User' },
     author_association: i.author_association ?? 'MEMBER',
@@ -163,7 +166,7 @@ function commentJson(c: FakeComment) {
     id: c.id,
     body: c.body,
     user: c.user ?? { login: 'alice', type: 'User' },
-    author_association: 'MEMBER',
+    author_association: c.author_association ?? 'MEMBER',
     created_at: at,
     updated_at: at,
     html_url: `https://github.com/x/y/issues/1#issuecomment-${c.id}`,

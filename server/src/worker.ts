@@ -10,6 +10,7 @@ import { loadConfig } from './config/config.ts';
 import { assertSchemaCurrent } from './db/migrator.ts';
 import { createPool } from './db/pool.ts';
 import { assertDatabaseAllowed } from './db/test-barrier.ts';
+import { cleanupCheckouts } from './github/checkout.ts';
 import { GitHubClient } from './github/client.ts';
 import { type GitHubConfig, loadGitHubConfig } from './github/config.ts';
 import {
@@ -29,6 +30,7 @@ import {
 import { HEARTBEAT_CRON, HEARTBEAT_QUEUE, runHeartbeat } from './jobs/heartbeat.ts';
 import { RETENTION_CRON, RETENTION_QUEUE, runRetention } from './jobs/retention.ts';
 import { markStaleRuns, STALE_RUNS_CRON, STALE_RUNS_QUEUE } from './jobs/stale-runs.ts';
+import { runTriage, TRIAGE_CRON, TRIAGE_QUEUE } from './jobs/triage.ts';
 import { REDACT_PATHS } from './log/redaction.ts';
 
 export interface Worker {
@@ -97,6 +99,18 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, opts: W
     await boss.createQueue(GITHUB_RECONCILE_QUEUE, { policy: 'singleton' });
     await boss.schedule(GITHUB_RECONCILE_QUEUE, GITHUB_RECONCILE_CRON);
     await boss.work(GITHUB_RECONCILE_QUEUE, () => runReconcile(pool, client, log));
+
+    // Triage (plan 004, PR 2): only with AI configured too.
+    const checkout = { root: githubConfig.checkout.dir, maxBytes: githubConfig.checkout.maxBytes };
+    const leftovers = await cleanupCheckouts(checkout.root);
+    if (leftovers.length) log.info({ removed: leftovers }, 'interrupted checkouts removed');
+    if (agent.apiKey) {
+      await boss.createQueue(TRIAGE_QUEUE, { policy: 'singleton' });
+      await boss.schedule(TRIAGE_QUEUE, TRIAGE_CRON);
+      await boss.work(TRIAGE_QUEUE, async () => {
+        await runTriage({ pool, client, gateway, checkout, log });
+      });
+    }
   }
 
   boss.once('stopped', () => void pool.end());
@@ -104,6 +118,7 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, opts: W
     {
       ai: agent.apiKey ? 'enabled' : 'disabled (no API key configured)',
       github: githubConfig.app ? `enabled (poll every ${githubConfig.pollSeconds}s)` : 'disabled (GitHub App not configured)',
+      triage: githubConfig.app && agent.apiKey ? 'enabled' : 'disabled (needs the GitHub App and the Anthropic API key)',
       budget: agent.budget,
     },
     'worker started',

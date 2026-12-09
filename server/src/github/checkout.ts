@@ -161,17 +161,47 @@ export function checkoutDir(root: string, repo: Pick<RepositoryRow, 'id'>): stri
   return join(root, `repo-${repo.id}`);
 }
 
+function withLock<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+  const previous = locks.get(dir) ?? Promise.resolve();
+  const run = previous.catch(() => {}).then(fn);
+  locks.set(dir, run);
+  return run.finally(() => {
+    if (locks.get(dir) === run) locks.delete(dir);
+  });
+}
+
 export async function syncCheckout(client: GitHubClient, repo: RepositoryRow, o: CheckoutOptions): Promise<CheckoutResult> {
   if (!isAbsolute(o.root)) throw new CheckoutError('checkout root must be an absolute path');
   const dir = checkoutDir(o.root, repo);
-  const previous = locks.get(dir) ?? Promise.resolve();
-  const run = previous.catch(() => {}).then(() => doSync(client, repo, o, dir));
-  locks.set(dir, run);
-  try {
-    return await run;
-  } finally {
-    if (locks.get(dir) === run) locks.delete(dir);
+  return withLock(dir, () => doSync(client, repo, o, dir));
+}
+
+/**
+ * Syncs the checkout and runs `fn` while still holding the repository lock (plan 004, #11): no
+ * other sync can reset or clean the directory while the agent reads it.
+ */
+export async function withCheckout<T>(
+  client: GitHubClient,
+  repo: RepositoryRow,
+  o: CheckoutOptions,
+  fn: (checkout: CheckoutResult) => Promise<T>,
+): Promise<T> {
+  if (!isAbsolute(o.root)) throw new CheckoutError('checkout root must be an absolute path');
+  const dir = checkoutDir(o.root, repo);
+  return withLock(dir, async () => fn(await doSync(client, repo, o, dir)));
+}
+
+/** Removes leftovers of clones interrupted by a restart (`repo-<id>.tmp-*`). Called at worker start. */
+export async function cleanupCheckouts(root: string): Promise<string[]> {
+  const entries = await readdir(root).catch(() => [] as string[]);
+  const removed: string[] = [];
+  for (const name of entries) {
+    if (/^repo-\d+\.tmp-/.test(name)) {
+      await rm(join(root, name), { recursive: true, force: true });
+      removed.push(name);
+    }
   }
+  return removed;
 }
 
 async function doSync(client: GitHubClient, repo: RepositoryRow, o: CheckoutOptions, dir: string): Promise<CheckoutResult> {

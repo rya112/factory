@@ -78,6 +78,7 @@ export function buildSdkOptions(input: SdkOptionsInput): Options {
     systemPrompt: input.systemPrompt,
     maxTurns: input.maxTurns,
     maxBudgetUsd: input.maxBudgetUsd,
+    ...(input.effort ? { effort: input.effort } : {}),
     ...(input.outputSchema ? { outputFormat: { type: 'json_schema' as const, schema: input.outputSchema } } : {}),
     ...(input.stderr ? { stderr: input.stderr } : {}),
     ...(input.abortController ? { abortController: input.abortController } : {}),

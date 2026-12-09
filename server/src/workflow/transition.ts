@@ -11,10 +11,12 @@
 // Every GitHub write is audited at once (autocommit), so a later failure cannot erase the record
 // of what was already written.
 
+import { createHash } from 'node:crypto';
 import { type Actor, recordAudit } from '../agent/audit.ts';
 import { mask } from '../agent/masking.ts';
 import type { Pool } from '../db/pool.ts';
 import { type GitHubClient, GitHubError, type Issue } from '../github/client.ts';
+import { LABELS } from '../github/labels.ts';
 import type { RepositoryRow } from '../github/repos.ts';
 import { labelNames, upsertIssue } from '../github/sync.ts';
 import { canTransition, STATE_LABEL, stateFromLabels, type WorkflowState } from './states.ts';
@@ -38,9 +40,35 @@ export interface TransitionRequest {
   reason?: string;
   /** Final text of a comment to publish after the labels (already built and sanitized by the caller). */
   comment?: string;
+  /**
+   * SHA-256 of the issue body the caller based its decision on (e.g. the triage). If the body on
+   * GitHub differs now, the transition is cancelled (content_changed) and nothing is published.
+   */
+  expectedBodySha256?: string;
+  /** Labels to add or remove besides the state label: only factory:sensitive. */
+  addLabels?: readonly SideLabel[];
+  removeLabels?: readonly SideLabel[];
 }
 
-export type CancelReason = 'state_changed' | 'gone' | 'pull_request' | 'closed' | 'labels_changed' | 'labels_conflict';
+/** Labels a transition may set besides the state label. */
+export const SIDE_LABELS = [LABELS.sensitive] as const;
+export type SideLabel = (typeof SIDE_LABELS)[number];
+
+export function bodySha256(body: string | null | undefined): string {
+  return createHash('sha256')
+    .update(body ?? '')
+    .digest('hex');
+}
+
+export type CancelReason =
+  | 'state_changed'
+  | 'gone'
+  | 'pull_request'
+  | 'closed'
+  | 'locked'
+  | 'labels_changed'
+  | 'labels_conflict'
+  | 'content_changed';
 
 export type TransitionResult =
   | { status: 'done'; state: WorkflowState; commentId?: number }
@@ -57,7 +85,13 @@ export async function workflowState(pool: Pool, repositoryId: number, number: nu
 
 export async function transition(pool: Pool, client: GitHubClient, req: TransitionRequest): Promise<TransitionResult> {
   const { repo, number, from, to } = req;
-  if (!canTransition(from, to)) throw new WorkflowError(`transition ${from} -> ${to} is not allowed`);
+  // from === to: same state, only side labels and/or a comment (e.g. a new triage of a triaged issue).
+  if (from === to ? from === 'rejected' : !canTransition(from, to)) {
+    throw new WorkflowError(`transition ${from} -> ${to} is not allowed`);
+  }
+  for (const l of [...(req.addLabels ?? []), ...(req.removeLabels ?? [])]) {
+    if (!(SIDE_LABELS as readonly string[]).includes(l)) throw new WorkflowError(`label ${l} cannot be set by a transition`);
+  }
   if (!Number.isSafeInteger(number) || number < 1) throw new WorkflowError('invalid issue number');
   const full = `${repo.owner}/${repo.name}`;
   // The Factory writes only to repositories the operator enabled and the App can still reach.
@@ -108,6 +142,10 @@ export async function transition(pool: Pool, client: GitHubClient, req: Transiti
     await upsertIssue(c, repo.id, issue);
     if (issue.pull_request !== undefined) return await cancel('pull_request', current);
     if (issue.state !== 'open') return await cancel('closed', current);
+    if (issue.locked) return await cancel('locked', current);
+    if (req.expectedBodySha256 !== undefined && bodySha256(issue.body) !== req.expectedBodySha256) {
+      return await cancel('content_changed', current);
+    }
 
     const labels = labelNames(issue.labels);
     const onGitHub = stateFromLabels(labels);
@@ -122,18 +160,22 @@ export async function transition(pool: Pool, client: GitHubClient, req: Transiti
     }
 
     // Writes: add first, then remove, so a failure in between never leaves the issue without a state.
-    const add = STATE_LABEL[to];
-    const remove = STATE_LABEL[from];
+    const add = from === to ? null : STATE_LABEL[to];
+    const remove = from === to ? null : STATE_LABEL[from];
+    const lowerNow = labels.map((l) => l.toLowerCase());
+    const sideAdd = (req.addLabels ?? []).filter((l) => !lowerNow.includes(l));
+    const sideRemove = (req.removeLabels ?? []).filter((l) => lowerNow.includes(l));
     const writeAudit = (action: string, details: Record<string, unknown>) => recordAudit(c, { ...base, actor: req.actor, action, details });
-    if (add) {
+    const toAdd = [...(add ? [add] : []), ...sideAdd];
+    if (toAdd.length) {
       wrote = true;
-      await client.addIssueLabels(repo.installation_id, repo.owner, repo.name, number, [add]);
-      await writeAudit('github.write.label_added', { label: add });
+      await client.addIssueLabels(repo.installation_id, repo.owner, repo.name, number, toAdd);
+      for (const label of toAdd) await writeAudit('github.write.label_added', { label });
     }
-    if (remove) {
+    for (const label of [...(remove ? [remove] : []), ...sideRemove]) {
       wrote = true;
-      if (await client.removeIssueLabel(repo.installation_id, repo.owner, repo.name, number, remove)) {
-        await writeAudit('github.write.label_removed', { label: remove });
+      if (await client.removeIssueLabel(repo.installation_id, repo.owner, repo.name, number, label)) {
+        await writeAudit('github.write.label_removed', { label });
       }
     }
     let commentId: number | undefined;
@@ -144,8 +186,8 @@ export async function transition(pool: Pool, client: GitHubClient, req: Transiti
       await writeAudit('github.write.comment_created', { commentId: posted.id, url: posted.html_url, length: req.comment.length });
     }
 
-    const lower = labels.map((l) => l.toLowerCase());
-    const newLabels = [...labels.filter((l) => l.toLowerCase() !== remove), ...(add && !lower.includes(add) ? [add] : [])];
+    const dropped = new Set<string>([...(remove ? [remove] : []), ...sideRemove]);
+    const newLabels = [...labels.filter((l) => !dropped.has(l.toLowerCase())), ...toAdd.filter((l) => !lowerNow.includes(l))];
     await c.query('BEGIN');
     try {
       await c.query('UPDATE github_issues SET labels = $3, synced_at = now() WHERE repository_id = $1 AND number = $2', [
@@ -153,12 +195,20 @@ export async function transition(pool: Pool, client: GitHubClient, req: Transiti
         number,
         newLabels,
       ]);
-      await setState(c, repo.id, number, to);
+      // A new question restarts the wait: only answers after it count (one answer, one re-triage).
+      await setState(c, repo.id, number, to, to === 'needs_info' && commentId !== undefined);
       await recordAudit(c, {
         ...base,
         actor: req.actor,
         action: 'workflow.transition',
-        details: { from, to, ...(req.reason ? { reason: req.reason } : {}), ...(commentId ? { commentId } : {}) },
+        details: {
+          from,
+          to,
+          ...(req.reason ? { reason: req.reason } : {}),
+          ...(commentId ? { commentId } : {}),
+          ...(sideAdd.length ? { added: sideAdd } : {}),
+          ...(sideRemove.length ? { removed: sideRemove } : {}),
+        },
       });
       await c.query('COMMIT');
     } catch (err) {
@@ -194,15 +244,21 @@ async function readIssue(client: GitHubClient, repo: RepositoryRow, number: numb
   }
 }
 
-async function setState(db: Pick<Pool, 'query'>, repositoryId: number, number: number, state: WorkflowState): Promise<void> {
+async function setState(
+  db: Pick<Pool, 'query'>,
+  repositoryId: number,
+  number: number,
+  state: WorkflowState,
+  askedAgain = false,
+): Promise<void> {
   await db.query(
     `INSERT INTO issue_workflow (repository_id, number, state, needs_info_at)
      VALUES ($1, $2, $3, CASE WHEN $3 = 'needs_info' THEN now() END)
      ON CONFLICT (repository_id, number) DO UPDATE SET state = EXCLUDED.state,
-       needs_info_at = CASE WHEN EXCLUDED.state = 'needs_info' AND issue_workflow.state <> 'needs_info' THEN now()
+       needs_info_at = CASE WHEN EXCLUDED.state = 'needs_info' AND (issue_workflow.state <> 'needs_info' OR $4) THEN now()
                             ELSE issue_workflow.needs_info_at END,
        state_changed_at = CASE WHEN issue_workflow.state <> EXCLUDED.state THEN now() ELSE issue_workflow.state_changed_at END,
        updated_at = now()`,
-    [repositoryId, number, state],
+    [repositoryId, number, state, askedAgain],
   );
 }

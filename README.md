@@ -97,6 +97,34 @@ Só vale a pena se o GitHub conseguir chegar ao Factory por um endereço **HTTPS
 
 O Factory confere a assinatura (`X-Hub-Signature-256`) antes de gravar qualquer coisa, ignora entregas repetidas e guarda só o tipo do evento e os ids, nunca o conteúdo.
 
+### Triagem e portão 1
+
+Com a GitHub App **e** a chave da Anthropic configuradas, o worker faz a triagem das issues novas, a cada minuto. Para cada uma:
+
+- confere se ela tem o que o tipo pede (passos para reproduzir, critérios de aceite...), procura duplicatas e lê o código da branch padrão, só leitura;
+- se faltar algo, publica perguntas e marca `factory:needs-info`; quando o autor responde, a triagem roda de novo (no máximo 3 vezes sozinha);
+- senão, marca `factory:triaged` e espera você;
+- marca `factory:sensitive` quando a mudança é sensível (segurança, CI, infraestrutura, migrações, dependências...). Só você desmarca.
+
+O comentário publicado é **montado pelo Factory** a partir de perguntas curtas, sem links, menções nem HTML, e avisa que foi gerado por IA. Cada triagem custa no máximo US$ 0,40.
+
+**Issues anteriores** ao `enable` não são triadas sozinhas (para não gastar com o backlog inteiro). Escolha quantas:
+```bash
+docker compose run --rm worker node server/src/cli/issues.ts triage-backlog seu-usuario/seu-repositorio --limit 10
+```
+
+**Portão 1** (até existir a interface):
+```bash
+docker compose run --rm worker node server/src/cli/issues.ts list seu-usuario/seu-repositorio
+docker compose run --rm worker node server/src/cli/issues.ts ready seu-usuario/seu-repositorio#12
+docker compose run --rm worker node server/src/cli/issues.ts needs-info seu-usuario/seu-repositorio#12 "Qual versão você usa?"
+docker compose run --rm worker node server/src/cli/issues.ts reject seu-usuario/seu-repositorio#12
+docker compose run --rm worker node server/src/cli/issues.ts unmark-sensitive seu-usuario/seu-repositorio#12
+```
+`reject` marca `factory:rejected` e **não fecha** a issue. Para ver o que a triagem faria sem publicar nada, acrescente `--dry-run` a `triage`.
+
+Se alguém mudar os rótulos `factory:*` direto no GitHub, o Factory segue o GitHub, com uma exceção: `factory:ready` colocado por outra pessoa não vale como portão 1.
+
 ### Problemas comuns
 
 | Sintoma | Causa provável | O que fazer |

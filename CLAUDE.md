@@ -31,8 +31,13 @@ server/                 API (Fastify) + worker (pg-boss) + migrações. TypeScri
     reconcile.ts        reconciliação de hora em hora (GraphQL de leitura) e reserva de cota de 10%
     labels.ts           rótulos factory:* (criados se faltarem; existentes nunca alterados)
     checkout.ts         checkout raso e somente leitura da branch padrão (git), lido pela triagem
-  src/workflow/         estados da issue e transição segura (relê no GitHub antes de escrever); sem Fastify nem SDK
-  src/cli/repos.ts      cadastro de repositórios por linha de comando (até existir a interface)
+  src/workflow/         regras do fluxo da issue; sem Fastify nem SDK
+    states.ts / transition.ts  estados e transição segura (relê no GitHub, confere o corpo, só então escreve)
+    triage.ts           triagem: dados com limites, task `triage` no checkout, resultado, gatilhos automáticos
+    comment.ts          monta e saneia todo texto publicado (o modelo nunca escreve o comentário)
+    sensitivity.ts      regras determinísticas de sensibilidade (só humano desmarca)
+    gate.ts             portão 1: ready, needs-info, reject, unmark-sensitive
+  src/cli/              linha de comando até existir a interface: repos.ts, issues.ts (triagem e portão 1), triage-smoke.ts
   src/db/               pool (com a barreira de testes), migrador, CLI de migração, migrations/NNNN_nome.sql
   src/jobs/             handlers de jobs da fila (heartbeat, execuções presas, retenção)
   src/log/              opções de log (redação de segredos)
@@ -84,6 +89,8 @@ spikes/sdk-permissions/ registro histórico do spike de permissões (RESULTS.md)
 | `npm run agent:smoke` | task `diagnostic` contra a API real (precisa de `ANTHROPIC_API_KEY`; teto US$ 0,10) |
 | `npm run github:smoke [-- owner/name]` | lê a App real (instalações, um repositório, ETag/304); precisa de `GITHUB_APP_ID` e da chave |
 | `npm run repos -- list \| discover \| enable owner/name \| disable owner/name` | cadastro de repositórios |
+| `npm run issues -- list \| triage \| triage-backlog \| ready \| needs-info \| reject \| unmark-sensitive` | triagem e portão 1 |
+| `npm run triage:smoke -- owner/name#N [--runs 2]` | triagem real sem publicar nada (custo e cache); precisa da App e da chave da Anthropic |
 | `npm run lint` / `npm run format` | Biome |
 | `npm run typecheck` | `tsc` em server e web |
 | `npm run build` | build da interface (`web/dist`) |
