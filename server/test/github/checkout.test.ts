@@ -143,6 +143,8 @@ describe('plan 004 RQ-6: read-only checkout', () => {
     assert.equal(config['core.symlinks'], 'false');
     assert.equal(config['protocol.allow'], 'never');
     assert.equal(config['protocol.file.allow'], undefined);
+    assert.equal(config['gc.auto'], '0', 'no background gc after fetch');
+    assert.equal(config['maintenance.auto'], 'false');
     assert.equal(env.ANTHROPIC_API_KEY, undefined, 'the worker environment is not inherited');
 
     // Nothing of the credential is persisted in the checkout.

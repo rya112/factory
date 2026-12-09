@@ -92,6 +92,10 @@ export function gitEnv(token: string, remote: string, allowFileProtocol = false)
     ['transfer.fsckObjects', 'true'],
     ['advice.detachedHead', 'false'],
     ['http.followRedirects', 'false'],
+    // No background gc/maintenance: no git process may outlive the sync (or touch files the agent reads).
+    ['gc.auto', '0'],
+    ['maintenance.auto', 'false'],
+    ['fetch.writeCommitGraph', 'false'],
     ['init.templateDir', ''],
   ];
   if (allowFileProtocol) config.push(['protocol.file.allow', 'always']);
@@ -133,7 +137,12 @@ function sanitize(err: unknown, token: string): string {
 async function dirSize(dir: string): Promise<number> {
   let total = 0;
   for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
-    if (entry.isFile()) total += (await lstat(join(entry.parentPath, entry.name))).size;
+    if (!entry.isFile()) continue;
+    // A file can vanish between the listing and the stat; it no longer takes space.
+    total += await lstat(join(entry.parentPath, entry.name)).then(
+      (st) => st.size,
+      () => 0,
+    );
   }
   return total;
 }
