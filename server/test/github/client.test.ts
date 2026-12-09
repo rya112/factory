@@ -155,6 +155,7 @@ describe('GitHub client', () => {
         'listIssues',
         'listOpenItems',
         'listRepoLabels',
+        'openIssueBlocks',
         'removeIssueLabel',
       ]);
     });

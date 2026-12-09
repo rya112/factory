@@ -28,6 +28,7 @@ import {
   runWebhookDeliveries,
 } from './jobs/github.ts';
 import { HEARTBEAT_CRON, HEARTBEAT_QUEUE, runHeartbeat } from './jobs/heartbeat.ts';
+import { PRIORITIZE_CRON, PRIORITIZE_QUEUE, runPrioritize } from './jobs/prioritize.ts';
 import { RETENTION_CRON, RETENTION_QUEUE, runRetention } from './jobs/retention.ts';
 import { markStaleRuns, STALE_RUNS_CRON, STALE_RUNS_QUEUE } from './jobs/stale-runs.ts';
 import { runTriage, TRIAGE_CRON, TRIAGE_QUEUE } from './jobs/triage.ts';
@@ -99,6 +100,13 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, opts: W
     await boss.createQueue(GITHUB_RECONCILE_QUEUE, { policy: 'singleton' });
     await boss.schedule(GITHUB_RECONCILE_QUEUE, GITHUB_RECONCILE_CRON);
     await boss.work(GITHUB_RECONCILE_QUEUE, () => runReconcile(pool, client, log));
+
+    // Daily prioritization (plan 004, PR 3): code only, no AI.
+    await boss.createQueue(PRIORITIZE_QUEUE, { policy: 'singleton' });
+    await boss.schedule(PRIORITIZE_QUEUE, PRIORITIZE_CRON);
+    await boss.work(PRIORITIZE_QUEUE, async () => {
+      await runPrioritize({ pool, client, timeZone: agent.budget.timeZone, log });
+    });
 
     // Triage (plan 004, PR 2): only with AI configured too.
     const checkout = { root: githubConfig.checkout.dir, maxBytes: githubConfig.checkout.maxBytes };

@@ -2,11 +2,12 @@
 // recently and webhooks can be lost, so once an hour the open issues and PRs of each enabled
 // repository are listed (GraphQL) and compared with the local copy:
 //   - open locally but not on GitHub: asked by number; closed/merged -> closed locally,
-//     deleted or transferred away -> removed from the copy;
+//     deleted or transferred away -> removed from the copy (its workflow state is audited first);
 //   - open on GitHub but missing, closed or older locally: the poll cursor is rewound so the next
 //     poll fetches them with every field (labels included).
 // Non-urgent: with less than 10% of the installation quota left, the repository is skipped.
 
+import { recordAudit } from '../agent/audit.ts';
 import { mask } from '../agent/masking.ts';
 import type { Pool } from '../db/pool.ts';
 import type { GitHubClient } from './client.ts';
@@ -52,6 +53,23 @@ export async function reconcileRepository(pool: Pool, client: GitHubClient, repo
       const states = await client.itemStates(repo.installation_id, repo.owner, repo.name, staleOpen);
       for (const [number, s] of states) {
         if (s === 'gone') {
+          // The workflow state goes with the issue (cascade): record it first (issue #15).
+          const w = (
+            await pool.query<{ state: string; sensitive: boolean; last_triage_run_id: string | null; priority_band: string | null }>(
+              'SELECT state, sensitive, last_triage_run_id, priority_band FROM issue_workflow WHERE repository_id = $1 AND number = $2',
+              [repo.id, number],
+            )
+          ).rows[0];
+          if (w) {
+            await recordAudit(pool, {
+              actor: 'system',
+              action: 'workflow.issue_gone',
+              repo: full,
+              subject: `#${number}`,
+              runId: w.last_triage_run_id,
+              details: { state: w.state, sensitive: w.sensitive, priorityBand: w.priority_band },
+            });
+          }
           await pool.query('DELETE FROM github_issues WHERE repository_id = $1 AND number = $2', [repo.id, number]);
           result.removed++;
         } else if (s.state === 'closed') {

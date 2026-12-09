@@ -9,7 +9,8 @@
 //      for gate 1 (factory:ready) and rejected stays terminal;
 //   5. only then writes: adds the new label, removes the old one, publishes the comment if any.
 // Every GitHub write is audited at once (autocommit), so a later failure cannot erase the record
-// of what was already written.
+// of what was already written. The priority band label (setPriorityBand, at the end) follows the
+// same rules but never touches the state.
 
 import { createHash } from 'node:crypto';
 import { type Actor, recordAudit } from '../agent/audit.ts';
@@ -260,5 +261,105 @@ async function setState(
        state_changed_at = CASE WHEN issue_workflow.state <> EXCLUDED.state THEN now() ELSE issue_workflow.state_changed_at END,
        updated_at = now()`,
     [repositoryId, number, state, askedAgain],
+  );
+}
+
+// --- priority band (plan 004, PR 3, RQ-19, RQ-23) ---------------------------------------------------
+
+export const BANDS = ['p0', 'p1', 'p2', 'p3'] as const;
+export type Band = (typeof BANDS)[number];
+export const BAND_LABEL: Readonly<Record<Band, string>> = { p0: LABELS.p0, p1: LABELS.p1, p2: LABELS.p2, p3: LABELS.p3 };
+const BAND_LABELS = new Set<string>(Object.values(BAND_LABEL));
+
+/** Band labels among the labels of an issue (compared case-insensitively, like GitHub). */
+export function bandLabelsOf(labels: readonly string[]): string[] {
+  return labels.filter((l) => BAND_LABELS.has(l.toLowerCase()));
+}
+
+export type BandResult =
+  | { status: 'done'; added: boolean; removed: string[] }
+  | { status: 'unchanged' }
+  | { status: 'cancelled'; reason: 'gone' | 'pull_request' | 'closed' | 'locked' | 'rejected' };
+
+/**
+ * Writes the priority band of an issue: adds factory:pN and removes any other band label. Like a
+ * transition, it runs under the issue lock and re-reads the issue on GitHub first; it never
+ * changes the workflow state (RQ-23) and writes nothing when the band on GitHub is already right.
+ */
+export async function setPriorityBand(
+  pool: Pool,
+  client: GitHubClient,
+  req: { repo: RepositoryRow; number: number; band: Band; actor: Actor; runId?: number },
+): Promise<BandResult> {
+  const { repo, number, band } = req;
+  if (!BANDS.includes(band)) throw new WorkflowError('invalid band');
+  if (!Number.isSafeInteger(number) || number < 1) throw new WorkflowError('invalid issue number');
+  const full = `${repo.owner}/${repo.name}`;
+  const fresh = await pool.query<{ ok: boolean }>('SELECT enabled AND accessible AND NOT archived AS ok FROM repositories WHERE id = $1', [
+    repo.id,
+  ]);
+  if (!fresh.rows[0]?.ok) throw new WorkflowError(`${full} is not enabled`);
+  const base = { repo: full, subject: `#${number}`, actor: req.actor };
+  const details = req.runId !== undefined ? { priorityRun: req.runId } : {};
+
+  const c = await pool.connect();
+  try {
+    await c.query('SELECT pg_advisory_lock($1::int, $2::int)', [repo.id, number]);
+    const state = (
+      await c.query<{ state: WorkflowState }>('SELECT state FROM issue_workflow WHERE repository_id = $1 AND number = $2', [
+        repo.id,
+        number,
+      ])
+    ).rows[0]?.state;
+    if (state === 'rejected') return { status: 'cancelled', reason: 'rejected' };
+
+    const issue = await readIssue(client, repo, number);
+    if (issue === 'gone') return { status: 'cancelled', reason: 'gone' };
+    await upsertIssue(c, repo.id, issue);
+    if (issue.pull_request !== undefined) return { status: 'cancelled', reason: 'pull_request' };
+    if (issue.state !== 'open') return { status: 'cancelled', reason: 'closed' };
+    if (issue.locked) return { status: 'cancelled', reason: 'locked' };
+
+    const labels = labelNames(issue.labels);
+    const want = BAND_LABEL[band];
+    const present = bandLabelsOf(labels);
+    const toRemove = present.filter((l) => l.toLowerCase() !== want);
+    const add = !present.some((l) => l.toLowerCase() === want);
+    if (!add && !toRemove.length) {
+      await setBand(c, repo.id, number, band);
+      return { status: 'unchanged' };
+    }
+    // Add first, then remove: a failure in between leaves two bands, never none; the next run fixes it.
+    if (add) {
+      await client.addIssueLabels(repo.installation_id, repo.owner, repo.name, number, [want]);
+      await recordAudit(c, { ...base, action: 'github.write.label_added', details: { label: want, ...details } });
+    }
+    const removed: string[] = [];
+    for (const label of toRemove) {
+      if (await client.removeIssueLabel(repo.installation_id, repo.owner, repo.name, number, label.toLowerCase())) {
+        removed.push(label.toLowerCase());
+        await recordAudit(c, { ...base, action: 'github.write.label_removed', details: { label: label.toLowerCase(), ...details } });
+      }
+    }
+    const dropped = new Set(toRemove.map((l) => l.toLowerCase()));
+    const newLabels = [...labels.filter((l) => !dropped.has(l.toLowerCase())), ...(add ? [want] : [])];
+    await c.query('UPDATE github_issues SET labels = $3, synced_at = now() WHERE repository_id = $1 AND number = $2', [
+      repo.id,
+      number,
+      newLabels,
+    ]);
+    await setBand(c, repo.id, number, band);
+    return { status: 'done', added: add, removed };
+  } finally {
+    await c.query('SELECT pg_advisory_unlock($1::int, $2::int)', [repo.id, number]).catch(() => {});
+    c.release();
+  }
+}
+
+async function setBand(db: Pick<Pool, 'query'>, repositoryId: number, number: number, band: Band): Promise<void> {
+  await db.query(
+    `INSERT INTO issue_workflow (repository_id, number, priority_band) VALUES ($1, $2, $3)
+     ON CONFLICT (repository_id, number) DO UPDATE SET priority_band = EXCLUDED.priority_band, updated_at = now()`,
+    [repositoryId, number, band],
   );
 }

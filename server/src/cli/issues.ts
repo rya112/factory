@@ -6,6 +6,8 @@
 //   npm run issues -- needs-info owner/name#N "<text>"
 //   npm run issues -- reject owner/name#N
 //   npm run issues -- unmark-sensitive owner/name#N
+//   npm run issues -- prioritize owner/name [--confirm]
+//   npm run issues -- queue owner/name
 // In Docker: docker compose run --rm worker node server/src/cli/issues.ts <command>
 
 import { loadAgentConfig } from '../agent/config.ts';
@@ -17,6 +19,7 @@ import { GitHubClient } from '../github/client.ts';
 import { loadGitHubConfig } from '../github/config.ts';
 import { findRepository, RepositoryError, type RepositoryRow } from '../github/repos.ts';
 import { askForInfo, markReady, reject, unmarkSensitive } from '../workflow/gate.ts';
+import { autoReorder, latestQueue, type PrioritizeResult, prioritizeRepository, type RankedIssue } from '../workflow/priority.ts';
 import type { TransitionResult } from '../workflow/transition.ts';
 import { backlogIssues, type TriageDeps, type TriageResult, triageIssue } from '../workflow/triage.ts';
 
@@ -24,7 +27,9 @@ const USAGE = `usage: issues list <owner/name>
        issues triage <owner/name#N> [--dry-run]
        issues triage-backlog <owner/name> --limit <N> [--dry-run]
        issues ready | reject | unmark-sensitive <owner/name#N>
-       issues needs-info <owner/name#N> "<text>"`;
+       issues needs-info <owner/name#N> "<text>"
+       issues prioritize <owner/name> [--confirm]
+       issues queue <owner/name>`;
 
 /** Most issues one triage-backlog call may triage (each one is a paid AI run). */
 export const MAX_BACKLOG_LIMIT = 50;
@@ -61,6 +66,33 @@ function describeTriage(n: number, r: TriageResult): string[] {
       r.status === 'dry_run' ? '  comment that would be published:' : '  comment published:',
       ...r.comment.split('\n').map((l) => `    ${l}`),
     );
+  return lines;
+}
+
+function describeRanked(i: RankedIssue): string[] {
+  const head = i.rank === null ? 'blocked' : `${i.rank}.`;
+  const lines = [
+    `${head.padEnd(8)} #${String(i.number).padEnd(6)} ${i.band.toUpperCase()} ${String(i.score).padStart(3)}${i.stalled ? ' STALLED' : ''}  ${i.title.slice(0, 70)}`,
+  ];
+  if (i.blockedReasons.length) lines.push(`           ${i.blockedReasons.join('; ')}`);
+  lines.push(
+    `           ${Object.entries(i.components)
+      .map(([k, c]) => `${k} ${c.points}/${c.max} (${c.reason})`)
+      .join(' · ')}`,
+  );
+  return lines;
+}
+
+function describePrioritization(r: PrioritizeResult, auto: boolean): string[] {
+  if (r.status === 'deferred') return [`deferred: ${r.reason}`];
+  const lines = [
+    `run ${r.runId}: ${r.issues.length} issues, ${r.issues.filter((i) => i.rank === null).length} blocked, blocking from ${r.blockingSource}`,
+    r.mode === 'applied'
+      ? `bands applied: ${r.labelsChanged} label change(s)${r.labelsPending ? `, ${r.labelsPending} pending` : ''}`
+      : `suggestion only (auto-reorder is ${auto ? 'on' : 'off'}): nothing written on GitHub; apply with --confirm`,
+  ];
+  for (const e of r.errors) lines.push(`  error ${e}`);
+  for (const i of r.issues) lines.push(...describeRanked(i));
   return lines;
 }
 
@@ -142,6 +174,26 @@ export async function runIssuesCli(deps: CliDeps, args: string[]): Promise<void>
       const text = rest.filter((a) => a !== '--dry-run').join(' ');
       if (!text.trim()) throw new RepositoryError('needs-info needs the text to publish, in quotes');
       print(`#${number}: ${describeTransition(await askForInfo(pool, client, await repoOf(repo), number, text))}`);
+      return;
+    }
+    case 'prioritize': {
+      if (!target) throw new RepositoryError(USAGE);
+      const repo = await repoOf(target);
+      const confirm = rest.includes('--confirm');
+      const r = await prioritizeRepository(pool, client, repo, { trigger: 'manual', actor: 'operator', confirm });
+      for (const l of describePrioritization(r, await autoReorder(pool, repo.id))) print(l);
+      return;
+    }
+    case 'queue': {
+      if (!target) throw new RepositoryError(USAGE);
+      const repo = await findRepository(pool, target);
+      const q = await latestQueue(pool, repo.id);
+      if (!q.run) {
+        print('Not prioritized yet (issues prioritize owner/name).');
+        return;
+      }
+      print(`run ${q.run.id} (${q.run.mode}) at ${q.run.started_at.toISOString()}, blocking from ${q.run.blocking_source}`);
+      for (const i of q.rows) for (const l of describeRanked(i)) print(l);
       return;
     }
     default:

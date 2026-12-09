@@ -160,6 +160,8 @@ export interface OpenItem {
 
 const OPEN_PAGE = 'pageInfo { hasNextPage endCursor } nodes { number updatedAt }';
 
+const BLOCKS_PAGE = 'pageInfo { hasNextPage endCursor } nodes { number subIssuesSummary { total completed }';
+
 export const GRAPHQL_QUERIES = {
   openIssues: `query OpenIssues($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) { items: issues(states: OPEN, first: 100, after: $after) { ${OPEN_PAGE} } }
@@ -167,7 +169,27 @@ export const GRAPHQL_QUERIES = {
   openPullRequests: `query OpenPullRequests($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) { items: pullRequests(states: OPEN, first: 100, after: $after) { ${OPEN_PAGE} } }
 }`,
+  // Blocking of open issues for the prioritization (plan 004, RQ-18): open native dependencies
+  // (issueDependenciesSummary.blockedBy counts the open blockers) and open sub-issues.
+  openIssueBlocks: `query OpenIssueBlocks($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) { blocks: issues(states: OPEN, first: 100, after: $after) { ${BLOCKS_PAGE} issueDependenciesSummary { blockedBy } } } }
+}`,
+  // Fallback when the API has no native dependencies: sub-issues only.
+  openIssueSubIssues: `query OpenIssueSubIssues($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) { blocks: issues(states: OPEN, first: 100, after: $after) { ${BLOCKS_PAGE} } } }
+}`,
 } as const;
+
+/** Where the blocking information came from (detected at run time, never presumed). */
+export type BlockingSource = 'dependencies_and_sub_issues' | 'sub_issues' | 'none';
+
+export interface IssueBlocks {
+  number: number;
+  /** Open issues this one is blocked by (native dependencies); 0 when the source lacks them. */
+  openBlockers: number;
+  /** Open sub-issues: the issue waits for them. */
+  openSubIssues: number;
+}
 
 /** Most items checked in one itemStates query. */
 export const ITEM_STATES_BATCH = 50;
@@ -194,6 +216,7 @@ interface GraphQLError {
   type?: string;
   path?: (string | number)[];
   message?: string;
+  extensions?: { code?: string };
 }
 
 export type Conditional<T> = { status: 304 } | { status: 200; data: T; etag: string | undefined; hasNext: boolean };
@@ -401,6 +424,52 @@ export class GitHubClient {
     return out;
   }
 
+  /**
+   * Blocking of every open issue. The features are detected at run time: a field the API does not
+   * know falls back to the next query, and with none of them the criterion is skipped ('none').
+   */
+  async openIssueBlocks(installationId: number, owner: string, repo: string): Promise<{ source: BlockingSource; items: IssueBlocks[] }> {
+    const attempts = [
+      ['dependencies_and_sub_issues', GRAPHQL_QUERIES.openIssueBlocks],
+      ['sub_issues', GRAPHQL_QUERIES.openIssueSubIssues],
+    ] as const;
+    for (const [source, query] of attempts) {
+      try {
+        return { source, items: await this.#openIssueBlocks(installationId, owner, repo, query) };
+      } catch (e) {
+        if (!(e instanceof GitHubError && e.detail === 'undefined_field')) throw e;
+      }
+    }
+    return { source: 'none', items: [] };
+  }
+
+  async #openIssueBlocks(installationId: number, owner: string, repo: string, query: string): Promise<IssueBlocks[]> {
+    type Node = {
+      number: number;
+      subIssuesSummary: { total: number; completed: number } | null;
+      issueDependenciesSummary?: { blockedBy: number } | null;
+    };
+    const out: IssueBlocks[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < 100; page++) {
+      const data = (await this.#graphql(installationId, query, { owner, name: repo, after })) as {
+        repository: { blocks: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: Node[] } } | null;
+      };
+      if (!data.repository) throw new GitHubError('graphql', 200, 'repository not found');
+      for (const n of data.repository.blocks.nodes) {
+        const sub = n.subIssuesSummary;
+        out.push({
+          number: n.number,
+          openBlockers: Math.max(0, n.issueDependenciesSummary?.blockedBy ?? 0),
+          openSubIssues: sub ? Math.max(0, sub.total - sub.completed) : 0,
+        });
+      }
+      if (!data.repository.blocks.pageInfo.hasNextPage) break;
+      after = data.repository.blocks.pageInfo.endCursor;
+    }
+    return out;
+  }
+
   /** Current state of specific issues/PRs. A number that no longer resolves in this repository is 'gone'. */
   async itemStates(installationId: number, owner: string, repo: string, numbers: number[]): Promise<Map<number, ItemState>> {
     const out = new Map<number, ItemState>();
@@ -434,6 +503,9 @@ export class GitHubClient {
     const r = await this.#call('graphql', { installationId, body: { query, variables } });
     const body = r.data as { data?: unknown; errors?: GraphQLError[] };
     const errors = (body.errors ?? []).filter((e) => !tolerated(e));
+    // A field this API does not have (a feature not available here): callers may fall back.
+    if (errors.some((e) => e.extensions?.code === 'undefinedField'))
+      throw new GitHubError('graphql', r.status, 'undefined field', 'undefined_field');
     if (errors.length) throw new GitHubError('graphql', r.status, (errors[0]?.type ?? errors[0]?.message ?? 'error').slice(0, 200));
     return body.data;
   }
