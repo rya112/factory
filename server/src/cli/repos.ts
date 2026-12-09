@@ -48,6 +48,8 @@ async function run(pool: Pool, [cmd, arg]: string[]): Promise<void> {
       const r = await enableRepository(pool, c, arg);
       console.log(`enabled ${r.repo} (default branch protection: ${r.protection})`);
       if (r.warning) console.log(`WARNING: ${r.warning}`);
+      if (r.labelsCreated.length) console.log(`labels created: ${r.labelsCreated.join(', ')}`);
+      if (r.labelsWarning) console.log(`WARNING: ${r.labelsWarning}`);
       return;
     }
     case 'disable': {

@@ -1,0 +1,208 @@
+// Safe state transition (spec section 4; plan 004, RQ-4, RQ-7). Collaborators can change labels or
+// close the issue directly on GitHub, so every transition:
+//   0. refuses repositories that are not enabled;
+//   1. locks the issue locally (one transition at a time per issue, advisory lock);
+//   2. checks that the local state is the one the caller expects;
+//   3. re-reads the issue on GitHub (no ETag) and stores what it sees;
+//   4. cancels if the issue is closed, gone, a PR, or its factory:* state labels are not the
+//      expected ones; the local state then follows GitHub, except that a label never stands in
+//      for gate 1 (factory:ready) and rejected stays terminal;
+//   5. only then writes: adds the new label, removes the old one, publishes the comment if any.
+// Every GitHub write is audited at once (autocommit), so a later failure cannot erase the record
+// of what was already written.
+
+import { type Actor, recordAudit } from '../agent/audit.ts';
+import { mask } from '../agent/masking.ts';
+import type { Pool } from '../db/pool.ts';
+import { type GitHubClient, GitHubError, type Issue } from '../github/client.ts';
+import type { RepositoryRow } from '../github/repos.ts';
+import { labelNames, upsertIssue } from '../github/sync.ts';
+import { canTransition, STATE_LABEL, stateFromLabels, type WorkflowState } from './states.ts';
+
+export class WorkflowError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkflowError';
+  }
+}
+
+export interface TransitionRequest {
+  repo: RepositoryRow;
+  number: number;
+  /** State the caller believes the issue is in; anything else cancels the transition. */
+  from: WorkflowState;
+  to: WorkflowState;
+  actor: Actor;
+  runId?: string | null;
+  /** Short reason kept in the audit trail. */
+  reason?: string;
+  /** Final text of a comment to publish after the labels (already built and sanitized by the caller). */
+  comment?: string;
+}
+
+export type CancelReason = 'state_changed' | 'gone' | 'pull_request' | 'closed' | 'labels_changed' | 'labels_conflict';
+
+export type TransitionResult =
+  | { status: 'done'; state: WorkflowState; commentId?: number }
+  | { status: 'cancelled'; reason: CancelReason; state: WorkflowState | 'conflict' };
+
+/** Current workflow state of an issue (backlog when the Factory never touched it). */
+export async function workflowState(pool: Pool, repositoryId: number, number: number): Promise<WorkflowState> {
+  const r = await pool.query<{ state: WorkflowState }>('SELECT state FROM issue_workflow WHERE repository_id = $1 AND number = $2', [
+    repositoryId,
+    number,
+  ]);
+  return r.rows[0]?.state ?? 'backlog';
+}
+
+export async function transition(pool: Pool, client: GitHubClient, req: TransitionRequest): Promise<TransitionResult> {
+  const { repo, number, from, to } = req;
+  if (!canTransition(from, to)) throw new WorkflowError(`transition ${from} -> ${to} is not allowed`);
+  if (!Number.isSafeInteger(number) || number < 1) throw new WorkflowError('invalid issue number');
+  const full = `${repo.owner}/${repo.name}`;
+  // The Factory writes only to repositories the operator enabled and the App can still reach.
+  const fresh = await pool.query<{ ok: boolean }>('SELECT enabled AND accessible AND NOT archived AS ok FROM repositories WHERE id = $1', [
+    repo.id,
+  ]);
+  if (!fresh.rows[0]?.ok) throw new WorkflowError(`${full} is not enabled`);
+  const subject = `#${number}`;
+  const base = { repo: full, subject, runId: req.runId ?? null };
+
+  // The local copy must exist for the foreign key; fetch it if the poll has not yet.
+  const known = await pool.query('SELECT 1 FROM github_issues WHERE repository_id = $1 AND number = $2', [repo.id, number]);
+  if (!known.rowCount) {
+    const first = await readIssue(client, repo, number);
+    if (first === 'gone') return { status: 'cancelled', reason: 'gone', state: from };
+    await upsertIssue(pool, repo.id, first);
+  }
+
+  // One transition per issue at a time: a session advisory lock on a single connection, with no
+  // transaction and no row lock held across the HTTP calls (the poller is never blocked). Each
+  // statement commits on its own, so audit events of writes already made survive any failure.
+  const c = await pool.connect();
+  let wrote = false;
+  try {
+    await c.query('SELECT pg_advisory_lock($1::int, $2::int)', [repo.id, number]);
+    const current =
+      (
+        await c.query<{ state: WorkflowState }>('SELECT state FROM issue_workflow WHERE repository_id = $1 AND number = $2', [
+          repo.id,
+          number,
+        ])
+      ).rows[0]?.state ?? 'backlog';
+
+    const cancel = async (reason: CancelReason, state: WorkflowState | 'conflict', details: Record<string, unknown> = {}) => {
+      await recordAudit(c, {
+        ...base,
+        actor: req.actor,
+        action: 'workflow.transition.cancelled',
+        details: { from, to, reason, current: state, ...details },
+      });
+      return { status: 'cancelled' as const, reason, state };
+    };
+
+    if (current !== from) return await cancel('state_changed', current);
+
+    const issue = await readIssue(client, repo, number);
+    if (issue === 'gone') return await cancel('gone', current);
+    await upsertIssue(c, repo.id, issue);
+    if (issue.pull_request !== undefined) return await cancel('pull_request', current);
+    if (issue.state !== 'open') return await cancel('closed', current);
+
+    const labels = labelNames(issue.labels);
+    const onGitHub = stateFromLabels(labels);
+    if (onGitHub === 'conflict') return await cancel('labels_conflict', 'conflict', { labels });
+    if (onGitHub !== from) {
+      // GitHub wins, except where a label would stand in for a human decision: anyone with triage
+      // permission can add factory:ready, so it never counts as gate 1, and rejected stays terminal.
+      // Those divergences are only recorded, for the operator to resolve.
+      const adopt = onGitHub !== 'ready' && current !== 'rejected';
+      if (adopt) await setState(c, repo.id, number, onGitHub);
+      return await cancel('labels_changed', adopt ? onGitHub : current, { labels, onGitHub, adopted: adopt });
+    }
+
+    // Writes: add first, then remove, so a failure in between never leaves the issue without a state.
+    const add = STATE_LABEL[to];
+    const remove = STATE_LABEL[from];
+    const writeAudit = (action: string, details: Record<string, unknown>) => recordAudit(c, { ...base, actor: req.actor, action, details });
+    if (add) {
+      wrote = true;
+      await client.addIssueLabels(repo.installation_id, repo.owner, repo.name, number, [add]);
+      await writeAudit('github.write.label_added', { label: add });
+    }
+    if (remove) {
+      wrote = true;
+      if (await client.removeIssueLabel(repo.installation_id, repo.owner, repo.name, number, remove)) {
+        await writeAudit('github.write.label_removed', { label: remove });
+      }
+    }
+    let commentId: number | undefined;
+    if (req.comment !== undefined) {
+      wrote = true;
+      const posted = await client.createIssueComment(repo.installation_id, repo.owner, repo.name, number, req.comment);
+      commentId = posted.id;
+      await writeAudit('github.write.comment_created', { commentId: posted.id, url: posted.html_url, length: req.comment.length });
+    }
+
+    const lower = labels.map((l) => l.toLowerCase());
+    const newLabels = [...labels.filter((l) => l.toLowerCase() !== remove), ...(add && !lower.includes(add) ? [add] : [])];
+    await c.query('BEGIN');
+    try {
+      await c.query('UPDATE github_issues SET labels = $3, synced_at = now() WHERE repository_id = $1 AND number = $2', [
+        repo.id,
+        number,
+        newLabels,
+      ]);
+      await setState(c, repo.id, number, to);
+      await recordAudit(c, {
+        ...base,
+        actor: req.actor,
+        action: 'workflow.transition',
+        details: { from, to, ...(req.reason ? { reason: req.reason } : {}), ...(commentId ? { commentId } : {}) },
+      });
+      await c.query('COMMIT');
+    } catch (err) {
+      await c.query('ROLLBACK').catch(() => {});
+      throw err;
+    }
+    return { status: 'done', state: to, ...(commentId ? { commentId } : {}) };
+  } catch (err) {
+    if (wrote) {
+      // Part of the change may be on GitHub already: the next transition re-reads it and cancels if it diverged.
+      await recordAudit(c, {
+        ...base,
+        actor: req.actor,
+        action: 'workflow.transition.failed',
+        details: { from, to, error: mask((err as Error).message).slice(0, 500) },
+      }).catch(() => {});
+    }
+    throw err;
+  } finally {
+    await c.query('SELECT pg_advisory_unlock($1::int, $2::int)', [repo.id, number]).catch(() => {});
+    c.release();
+  }
+}
+
+async function readIssue(client: GitHubClient, repo: RepositoryRow, number: number): Promise<Issue | 'gone'> {
+  try {
+    return await client.getIssue(repo.installation_id, repo.owner, repo.name, number);
+  } catch (e) {
+    // 404: deleted or never existed; 410: deleted. A transferred issue answers 301, which the
+    // client refuses to follow: that is an error, never a write somewhere else.
+    if (e instanceof GitHubError && (e.status === 404 || e.status === 410)) return 'gone';
+    throw e;
+  }
+}
+
+async function setState(db: Pick<Pool, 'query'>, repositoryId: number, number: number, state: WorkflowState): Promise<void> {
+  await db.query(
+    `INSERT INTO issue_workflow (repository_id, number, state, needs_info_at)
+     VALUES ($1, $2, $3, CASE WHEN $3 = 'needs_info' THEN now() END)
+     ON CONFLICT (repository_id, number) DO UPDATE SET state = EXCLUDED.state,
+       needs_info_at = CASE WHEN EXCLUDED.state = 'needs_info' AND issue_workflow.state <> 'needs_info' THEN now()
+                            ELSE issue_workflow.needs_info_at END,
+       state_changed_at = CASE WHEN issue_workflow.state <> EXCLUDED.state THEN now() ELSE issue_workflow.state_changed_at END,
+       updated_at = now()`,
+    [repositoryId, number, state],
+  );
+}

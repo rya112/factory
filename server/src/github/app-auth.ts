@@ -1,7 +1,8 @@
 // GitHub App authentication (plan 003, RQ-2). The App signs a short JWT with its private key and
 // exchanges it for an installation token (1 hour). Tokens live only in memory and are requested
 // already restricted to the permissions of the job: the sync token is read-only even after the
-// App itself gains write permissions (stage 5).
+// App itself gained Issues: write (plan 004, D-7); only the issue write operations use a token
+// that can write, and the checkout uses one that can only read contents.
 
 import { type KeyObject, sign } from 'node:crypto';
 
@@ -11,6 +12,18 @@ export const READ_ONLY_PERMISSIONS = {
   issues: 'read',
   pull_requests: 'read',
   checks: 'read',
+  contents: 'read',
+} as const;
+
+/** Tokens of the issue write operations: comments and labels (plan 004, RQ-1, D-7). */
+export const ISSUES_WRITE_PERMISSIONS = {
+  metadata: 'read',
+  issues: 'write',
+} as const;
+
+/** Token handed to git for the read-only checkout (plan 004, RQ-6). */
+export const CONTENTS_READ_PERMISSIONS = {
+  metadata: 'read',
   contents: 'read',
 } as const;
 
@@ -43,8 +56,8 @@ export const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 export class TokenCache {
   readonly #tokens = new Map<string, InstallationToken>();
 
-  key(installationId: number, permissions: TokenPermissions): string {
-    return `${installationId}:${Object.entries(permissions)
+  key(installationId: number, permissions: TokenPermissions, repo?: string): string {
+    return `${installationId}:${repo ?? '*'}:${Object.entries(permissions)
       .sort()
       .map(([k, v]) => `${k}=${v}`)
       .join(',')}`;

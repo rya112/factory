@@ -7,6 +7,7 @@
 
 import { createPrivateKey, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { ConfigError } from '../config/config.ts';
 
 export interface GitHubAppConfig {
@@ -20,11 +21,16 @@ export interface GitHubConfig {
   app: GitHubAppConfig | undefined;
   /** Polling interval of each enabled repository, in seconds (RNF8: 120). */
   pollSeconds: number;
+  /** Read-only checkouts of the default branches (plan 004, RQ-6). */
+  checkout: { dir: string; maxBytes: number };
 }
 
 type Env = Record<string, string | undefined>;
 
 export const DEFAULT_POLL_SECONDS = 120;
+/** Volume of the worker (compose.yaml). */
+export const DEFAULT_CHECKOUT_DIR = '/var/lib/factory/checkouts';
+export const DEFAULT_CHECKOUT_MAX_MB = 500;
 
 export function loadGitHubConfig(
   env: Env = process.env,
@@ -70,8 +76,18 @@ export function loadGitHubConfig(
     else pollSeconds = n;
   }
 
+  const checkoutDir = (env.GITHUB_CHECKOUT_DIR ?? '').trim() || DEFAULT_CHECKOUT_DIR;
+  if (!isAbsolute(checkoutDir) && !checkoutDir.startsWith('/')) problems.push('GITHUB_CHECKOUT_DIR must be an absolute path');
+  let maxMb = DEFAULT_CHECKOUT_MAX_MB;
+  const rawMax = env.GITHUB_CHECKOUT_MAX_MB;
+  if (rawMax !== undefined && rawMax.trim() !== '') {
+    const n = Number(rawMax);
+    if (!Number.isInteger(n) || n < 10 || n > 20_000) problems.push('GITHUB_CHECKOUT_MAX_MB must be an integer between 10 and 20000');
+    else maxMb = n;
+  }
+
   if (problems.length) throw new ConfigError(problems);
-  return { app, pollSeconds };
+  return { app, pollSeconds, checkout: { dir: checkoutDir, maxBytes: maxMb * 1024 * 1024 } };
 }
 
 export interface GitHubWebhookConfig {

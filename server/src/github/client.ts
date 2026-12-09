@@ -1,10 +1,19 @@
 // The only GitHub API client of the Factory (plan 003, RQ-3, D-1). It exposes a CLOSED list of
-// operations, each with a fixed method and path; there is no generic request function. In this
-// stage every operation is a read, except the token exchange and GraphQL, which GitHub requires
-// as POSTs. GraphQL only sends the fixed read queries of GRAPHQL_QUERIES (no mutation). A test
-// walks OPERATIONS and fails on any other write.
+// operations, each with a fixed method and path; there is no generic request function. Besides
+// the token exchange and GraphQL (POSTs that only read), the only writes are comments and
+// factory:* labels on issues (plan 004, RQ-1), marked `write` and sent with a token restricted to
+// issues: write + metadata: read. Nothing closes, edits or deletes an issue, and nothing touches
+// code or branches. GraphQL only sends the fixed read queries of GRAPHQL_QUERIES (no mutation).
+// A test walks OPERATIONS and fails on any other write.
 
-import { appJwt, READ_ONLY_PERMISSIONS, TokenCache, type TokenPermissions } from './app-auth.ts';
+import {
+  appJwt,
+  CONTENTS_READ_PERMISSIONS,
+  ISSUES_WRITE_PERMISSIONS,
+  READ_ONLY_PERMISSIONS,
+  TokenCache,
+  type TokenPermissions,
+} from './app-auth.ts';
 import type { GitHubAppConfig } from './config.ts';
 import { MAX_RETRIES, RateLimits, rateLimitWait } from './rate-limit.ts';
 
@@ -15,7 +24,19 @@ export const PER_PAGE = 100;
 
 type Auth = 'app' | 'installation';
 
-/** The closed list. Path parameters are {name}; every value is validated and URL-encoded. */
+/** Labels the Factory may add, remove or create: only its own prefix (plan 004, RQ-1). */
+export const FACTORY_LABEL = /^factory:[a-z0-9-]{1,40}$/;
+/** GitHub refuses longer comments. */
+export const MAX_COMMENT_LENGTH = 65_536;
+/** No request waits longer than this for GitHub (rate-limit waits are separate and bounded). */
+export const REQUEST_TIMEOUT_MS = 30_000;
+/** Safety bound for paginated lists of comments and labels. */
+const MAX_LIST_PAGES = 10;
+
+/**
+ * The closed list. Path parameters are {name}; every value is validated and URL-encoded.
+ * `write: true` = changes something on GitHub; sent with ISSUES_WRITE_PERMISSIONS.
+ */
 export const OPERATIONS = {
   listInstallations: { method: 'GET', path: '/app/installations', auth: 'app' },
   createInstallationToken: { method: 'POST', path: '/app/installations/{installation_id}/access_tokens', auth: 'app' },
@@ -24,19 +45,39 @@ export const OPERATIONS = {
   getBranch: { method: 'GET', path: '/repos/{owner}/{repo}/branches/{branch}', auth: 'installation' },
   getBranchRules: { method: 'GET', path: '/repos/{owner}/{repo}/rules/branches/{branch}', auth: 'installation' },
   listIssues: { method: 'GET', path: '/repos/{owner}/{repo}/issues', auth: 'installation' },
+  getIssue: { method: 'GET', path: '/repos/{owner}/{repo}/issues/{issue_number}', auth: 'installation' },
+  listIssueComments: { method: 'GET', path: '/repos/{owner}/{repo}/issues/{issue_number}/comments', auth: 'installation' },
+  listRepoLabels: { method: 'GET', path: '/repos/{owner}/{repo}/labels', auth: 'installation' },
   graphql: { method: 'POST', path: '/graphql', auth: 'installation' },
-} as const satisfies Record<string, { method: 'GET' | 'POST'; path: string; auth: Auth }>;
+  createIssueComment: {
+    method: 'POST',
+    path: '/repos/{owner}/{repo}/issues/{issue_number}/comments',
+    auth: 'installation',
+    write: true,
+  },
+  addIssueLabels: { method: 'POST', path: '/repos/{owner}/{repo}/issues/{issue_number}/labels', auth: 'installation', write: true },
+  removeIssueLabel: {
+    method: 'DELETE',
+    path: '/repos/{owner}/{repo}/issues/{issue_number}/labels/{label}',
+    auth: 'installation',
+    write: true,
+  },
+  createLabel: { method: 'POST', path: '/repos/{owner}/{repo}/labels', auth: 'installation', write: true },
+} as const satisfies Record<string, { method: 'GET' | 'POST' | 'DELETE'; path: string; auth: Auth; write?: true }>;
 
 export type OperationName = keyof typeof OPERATIONS;
 
 export class GitHubError extends Error {
   readonly status: number;
   readonly operation: OperationName;
-  constructor(operation: OperationName, status: number, detail: string) {
+  /** First validation error code GitHub sent (e.g. already_exists), when any. */
+  readonly detail: string | undefined;
+  constructor(operation: OperationName, status: number, detail: string, code?: string) {
     super(`GitHub ${operation} failed: HTTP ${status}${detail ? ` (${detail})` : ''}`);
     this.name = 'GitHubError';
     this.status = status;
     this.operation = operation;
+    this.detail = code;
   }
 }
 
@@ -56,6 +97,8 @@ export interface Repository {
   private: boolean;
   default_branch: string;
   archived: boolean;
+  /** Size of the repository on GitHub, in KB (history included). */
+  size?: number;
 }
 
 export interface Branch {
@@ -78,9 +121,29 @@ export interface Issue {
   user: { login: string; type: string } | null;
   author_association: string;
   pull_request?: unknown;
+  /** Native issue type (Bug/Feature/Task...), when the repository uses them. */
+  type?: { name: string } | null;
+  reactions?: { total_count: number };
+  /** Number of comments. */
+  comments?: number;
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+}
+
+export interface IssueComment {
+  id: number;
+  body: string | null;
+  user: { login: string; type: string } | null;
+  author_association: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Label {
+  name: string;
+  color: string;
+  description: string | null;
 }
 
 /** State of one issue or PR as seen by the reconciliation; 'gone' = deleted or transferred away. */
@@ -137,19 +200,29 @@ export type Conditional<T> = { status: 304 } | { status: 200; data: T; etag: str
 
 const SEGMENT = /^[A-Za-z0-9_.-]{1,100}$/;
 const BRANCH = /^[A-Za-z0-9_./-]{1,250}$/;
+const ISSUE_NUMBER = /^[1-9]\d{0,9}$/;
+
+function validParam(name: string, s: string): boolean {
+  switch (name) {
+    case 'branch':
+      return BRANCH.test(s) && !s.includes('..');
+    case 'installation_id':
+      return /^\d+$/.test(s);
+    case 'issue_number':
+      return ISSUE_NUMBER.test(s);
+    case 'label':
+      return FACTORY_LABEL.test(s);
+    default:
+      return SEGMENT.test(s) && s !== '.' && s !== '..';
+  }
+}
 
 function fill(path: string, params: Record<string, string | number>): string {
   return path.replace(/\{(\w+)\}/g, (_m, name: string) => {
     const v = params[name];
     if (v === undefined) throw new Error(`missing path parameter ${name}`);
     const s = String(v);
-    const ok =
-      name === 'branch'
-        ? BRANCH.test(s) && !s.includes('..')
-        : name === 'installation_id'
-          ? /^\d+$/.test(s)
-          : SEGMENT.test(s) && s !== '.' && s !== '..';
-    if (!ok) throw new Error(`invalid path parameter ${name}`);
+    if (!validParam(name, s)) throw new Error(`invalid path parameter ${name}`);
     return encodeURIComponent(s).replace(/%2F/g, '/');
   });
 }
@@ -168,8 +241,12 @@ interface CallOptions {
   query?: Record<string, string | number | undefined>;
   body?: unknown;
   installationId?: number;
-  permissions?: TokenPermissions;
   etag?: string;
+}
+
+function assertFactoryLabels(labels: readonly string[]): void {
+  if (labels.length === 0 || labels.length > 10) throw new Error('between 1 and 10 labels at a time');
+  for (const l of labels) if (!FACTORY_LABEL.test(l)) throw new Error('only factory:* labels can be written');
 }
 
 export class GitHubClient {
@@ -228,6 +305,83 @@ export class GitHubClient {
     return { status: 200, data: r.data as Issue[], etag: r.etag, hasNext: hasNext(r.link) };
   }
 
+  /** One issue (or PR) read fresh, without ETag: used before every state transition (plan 004, RQ-4). */
+  async getIssue(installationId: number, owner: string, repo: string, number: number): Promise<Issue> {
+    return (await this.#call('getIssue', { installationId, params: { owner, repo, issue_number: number } })).data as Issue;
+  }
+
+  /** Comments of an issue, oldest first; `since` (ISO time) keeps only those updated after it. */
+  async listIssueComments(installationId: number, owner: string, repo: string, number: number, since?: string): Promise<IssueComment[]> {
+    return this.#paginate<IssueComment>(
+      'listIssueComments',
+      { installationId, params: { owner, repo, issue_number: number }, query: since ? { since } : {} },
+      (d) => d as IssueComment[],
+      MAX_LIST_PAGES,
+    );
+  }
+
+  async listRepoLabels(installationId: number, owner: string, repo: string): Promise<Label[]> {
+    return this.#paginate<Label>('listRepoLabels', { installationId, params: { owner, repo } }, (d) => d as Label[], MAX_LIST_PAGES);
+  }
+
+  /** Publishes a comment. The text must already be the final, sanitized text (plan 004, D-8). */
+  async createIssueComment(
+    installationId: number,
+    owner: string,
+    repo: string,
+    number: number,
+    body: string,
+  ): Promise<{ id: number; html_url: string }> {
+    if (body.trim() === '' || body.length > MAX_COMMENT_LENGTH) throw new Error('comment must have 1 to 65536 characters');
+    const r = await this.#call('createIssueComment', { installationId, params: { owner, repo, issue_number: number }, body: { body } });
+    const d = r.data as { id: number; html_url: string };
+    return { id: d.id, html_url: d.html_url };
+  }
+
+  /** Adds factory:* labels (labels already on the issue stay). */
+  async addIssueLabels(installationId: number, owner: string, repo: string, number: number, labels: readonly string[]): Promise<void> {
+    assertFactoryLabels(labels);
+    await this.#call('addIssueLabels', { installationId, params: { owner, repo, issue_number: number }, body: { labels } });
+  }
+
+  /** Removes one factory:* label. False when the issue did not have it (404). */
+  async removeIssueLabel(installationId: number, owner: string, repo: string, number: number, label: string): Promise<boolean> {
+    try {
+      await this.#call('removeIssueLabel', { installationId, params: { owner, repo, issue_number: number, label } });
+      return true;
+    } catch (e) {
+      if (e instanceof GitHubError && e.operation === 'removeIssueLabel' && e.status === 404) return false;
+      throw e;
+    }
+  }
+
+  /** Creates a factory:* label. False when it already exists (422): an existing label is never changed. */
+  async createLabel(installationId: number, owner: string, repo: string, label: Label): Promise<boolean> {
+    assertFactoryLabels([label.name]);
+    if (!/^[0-9a-f]{6}$/.test(label.color)) throw new Error('label color must be 6 hex digits');
+    if ((label.description ?? '').length > 100) throw new Error('label description must have at most 100 characters');
+    try {
+      await this.#call('createLabel', {
+        installationId,
+        params: { owner, repo },
+        body: { name: label.name, color: label.color, description: label.description ?? '' },
+      });
+      return true;
+    } catch (e) {
+      // Only the label request itself: a 422 from the token exchange (permission not granted) is an error.
+      if (e instanceof GitHubError && e.operation === 'createLabel' && e.status === 422 && e.detail === 'already_exists') return false;
+      throw e;
+    }
+  }
+
+  /**
+   * Installation token that can only read contents, for `git` (plan 004, RQ-6). The caller passes
+   * it to git through the environment, never in a URL or argument, and does not keep it.
+   */
+  async contentsReadToken(installationId: number, repo: string): Promise<string> {
+    return this.#installationToken(installationId, CONTENTS_READ_PERMISSIONS, repo);
+  }
+
   /** Numbers and updatedAt of every open issue or PR (GraphQL, 100 per page). */
   async listOpenItems(installationId: number, owner: string, repo: string, kind: 'issues' | 'pullRequests'): Promise<OpenItem[]> {
     const query = kind === 'issues' ? GRAPHQL_QUERIES.openIssues : GRAPHQL_QUERIES.openPullRequests;
@@ -282,10 +436,15 @@ export class GitHubClient {
     return body.data;
   }
 
-  async #paginate<T>(op: OperationName, o: { installationId?: number }, pick: (d: unknown) => T[]): Promise<T[]> {
+  async #paginate<T>(
+    op: OperationName,
+    o: { installationId?: number; params?: CallOptions['params']; query?: CallOptions['query'] },
+    pick: (d: unknown) => T[],
+    maxPages = 100,
+  ): Promise<T[]> {
     const out: T[] = [];
-    for (let page = 1; page <= 100; page++) {
-      const r = await this.#call(op, { ...o, query: { per_page: PER_PAGE, page } });
+    for (let page = 1; page <= maxPages; page++) {
+      const r = await this.#call(op, { ...o, query: { ...o.query, per_page: PER_PAGE, page } });
       const items = pick(r.data);
       out.push(...items);
       if (!hasNext(r.link)) break;
@@ -293,11 +452,15 @@ export class GitHubClient {
     return out;
   }
 
-  async #installationToken(installationId: number, permissions: TokenPermissions): Promise<string> {
-    const key = this.#tokens.key(installationId, permissions);
+  /** `repo` restricts the token to that one repository (write and checkout tokens, plan 004). */
+  async #installationToken(installationId: number, permissions: TokenPermissions, repo?: string): Promise<string> {
+    const key = this.#tokens.key(installationId, permissions, repo);
     const cached = this.#tokens.get(key, this.#now());
     if (cached) return cached;
-    const r = await this.#call('createInstallationToken', { params: { installation_id: installationId }, body: { permissions } });
+    const r = await this.#call('createInstallationToken', {
+      params: { installation_id: installationId },
+      body: { permissions, ...(repo ? { repositories: [repo] } : {}) },
+    });
     const data = r.data as { token: string; expires_at: string };
     this.#tokens.set(key, { token: data.token, expiresAt: Date.parse(data.expires_at) });
     return data.token;
@@ -311,7 +474,11 @@ export class GitHubClient {
     const url = new URL(this.#base + fill(def.path, o.params ?? {}));
     for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
 
-    const permissions = o.permissions ?? READ_ONLY_PERMISSIONS;
+    const write = 'write' in def && def.write;
+    const permissions: TokenPermissions = write ? ISSUES_WRITE_PERMISSIONS : READ_ONLY_PERMISSIONS;
+    // Write tokens can reach only the repository being written (installation tokens otherwise cover every repository).
+    const tokenRepo = write ? String(o.params?.repo ?? '') : undefined;
+    if (write && !tokenRepo) throw new Error(`${op} needs a repository`);
     const scope = def.auth === 'app' ? 'app' : `installation:${o.installationId}`;
 
     for (let attempt = 0; ; attempt++) {
@@ -320,7 +487,7 @@ export class GitHubClient {
         auth = `Bearer ${appJwt(this.#app.appId, this.#app.privateKey, this.#now())}`;
       } else {
         if (o.installationId === undefined) throw new Error(`${op} needs an installation`);
-        auth = `token ${await this.#installationToken(o.installationId, permissions)}`;
+        auth = `token ${await this.#installationToken(o.installationId, permissions, tokenRepo)}`;
       }
       const headers: Record<string, string> = {
         accept: 'application/vnd.github+json',
@@ -336,6 +503,7 @@ export class GitHubClient {
         headers,
         ...(o.body !== undefined ? { body: JSON.stringify(o.body) } : {}),
         redirect: 'error',
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       // REST and GraphQL have separate quotas; GitHub names the one used in x-ratelimit-resource.
       const resource = res.headers.get('x-ratelimit-resource');
@@ -358,15 +526,25 @@ export class GitHubClient {
         continue;
       }
       if (res.status === 401 && def.auth === 'installation' && o.installationId !== undefined) {
-        this.#tokens.delete(this.#tokens.key(o.installationId, permissions));
+        this.#tokens.delete(this.#tokens.key(o.installationId, permissions, tokenRepo));
       }
-      throw new GitHubError(op, res.status, errorDetail(text, wait !== undefined));
+      throw new GitHubError(op, res.status, errorDetail(text, wait !== undefined), errorCode(text));
     }
   }
 }
 
 function hasNext(link: string | null): boolean {
   return !!link && /<[^>]+>;\s*rel="next"/.test(link);
+}
+
+/** First validation error code of GitHub's error body (e.g. already_exists). */
+function errorCode(text: string): string | undefined {
+  try {
+    const c = (JSON.parse(text) as { errors?: { code?: unknown }[] }).errors?.[0]?.code;
+    return typeof c === 'string' && /^[a-z_]{1,40}$/.test(c) ? c : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Short reason from GitHub's error body; never echoes headers or tokens. */

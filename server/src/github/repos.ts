@@ -5,6 +5,7 @@
 import { recordAudit } from '../agent/audit.ts';
 import type { Pool } from '../db/pool.ts';
 import { type GitHubClient, GitHubError, type Repository } from './client.ts';
+import { ensureLabels } from './labels.ts';
 
 export type Protection = 'pull_request' | 'protected_unverified' | 'none';
 
@@ -18,6 +19,7 @@ export interface RepositoryRow {
   archived: boolean;
   accessible: boolean;
   enabled: boolean;
+  enabled_at: Date | null;
   default_branch_protection: Protection | null;
   poll_etag: string | null;
   poll_cursor: Date | null;
@@ -153,6 +155,10 @@ export interface EnableResult {
   protection: Protection;
   /** Human-readable warning when the default branch does not require pull requests. */
   warning?: string;
+  /** factory:* labels created now (plan 004, RQ-2). */
+  labelsCreated: string[];
+  /** Why the labels could not be checked (e.g. the App lacks Issues: write); retried hourly. */
+  labelsWarning?: string;
 }
 
 export async function enableRepository(pool: Pool, client: GitHubClient, fullName: string): Promise<EnableResult> {
@@ -164,7 +170,8 @@ export async function enableRepository(pool: Pool, client: GitHubClient, fullNam
   const fresh = await client.getRepository(row.installation_id, row.owner, row.name);
   const protection = await checkProtection(client, row.installation_id, row.owner, row.name, fresh.default_branch);
   await pool.query(
-    `UPDATE repositories SET enabled = true, default_branch = $2, default_branch_protection = $3, protection_checked_at = now()
+    `UPDATE repositories SET enabled = true, enabled_at = now(), default_branch = $2, default_branch_protection = $3,
+       protection_checked_at = now()
      WHERE id = $1`,
     [row.id, fresh.default_branch, protection],
   );
@@ -180,7 +187,16 @@ export async function enableRepository(pool: Pool, client: GitHubClient, fullNam
       : protection === 'protected_unverified'
         ? `the default branch "${fresh.default_branch}" uses classic branch protection, which the App cannot inspect. Use a ruleset that requires pull requests (without the App in the bypass list): the Factory will refuse to open plan PRs here until it can verify it.`
         : `the default branch "${fresh.default_branch}" does not require pull requests. Add a ruleset that requires them (without the App in the bypass list): the Factory will refuse to open plan PRs here until then.`;
-  return { repo, protection, ...(warning ? { warning } : {}) };
+  // Labels are needed only when the Factory writes; failing here (e.g. Issues: write not accepted
+  // yet) does not block the read-only sync, and the hourly reconciliation tries again.
+  let labelsCreated: string[] = [];
+  let labelsWarning: string | undefined;
+  try {
+    labelsCreated = await ensureLabels(pool, client, row);
+  } catch (e) {
+    labelsWarning = `the factory:* labels could not be created (${(e as Error).message}). Check that the GitHub App has Issues: write and that the owner accepted it; the Factory retries every hour.`;
+  }
+  return { repo, protection, ...(warning ? { warning } : {}), labelsCreated, ...(labelsWarning ? { labelsWarning } : {}) };
 }
 
 export async function disableRepository(pool: Pool, fullName: string): Promise<string> {

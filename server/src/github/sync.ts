@@ -5,6 +5,7 @@
 // cursor appear. Issues and PRs are upserted with minimal fields; bodies are hashed, not stored.
 
 import { createHash } from 'node:crypto';
+import type { Queryable } from '../agent/audit.ts';
 import { mask } from '../agent/masking.ts';
 import type { Pool } from '../db/pool.ts';
 import type { GitHubClient, Issue } from './client.ts';
@@ -20,20 +21,23 @@ export interface PollResult {
   pages: number;
 }
 
-function labelNames(labels: Issue['labels']): string[] {
+export function labelNames(labels: Issue['labels']): string[] {
   return labels.map((l) => (typeof l === 'string' ? l : (l.name ?? ''))).filter(Boolean);
 }
 
-async function upsertIssue(pool: Pool, repositoryId: number, i: Issue): Promise<void> {
-  await pool.query(
+/** Stores the minimal copy of one issue or PR (also used by the workflow after re-reading an issue). */
+export async function upsertIssue(db: Queryable, repositoryId: number, i: Issue): Promise<void> {
+  await db.query(
     `INSERT INTO github_issues (repository_id, number, github_id, node_id, is_pull_request, title, state, labels,
-       author_login, author_type, author_association, body_sha256, created_at, updated_at, closed_at, synced_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now())
+       author_login, author_type, author_association, body_sha256, created_at, updated_at, closed_at,
+       issue_type, reactions, comments, synced_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, now())
      ON CONFLICT (repository_id, number) DO UPDATE SET github_id = EXCLUDED.github_id, node_id = EXCLUDED.node_id,
        is_pull_request = EXCLUDED.is_pull_request, title = EXCLUDED.title, state = EXCLUDED.state, labels = EXCLUDED.labels,
        author_login = EXCLUDED.author_login, author_type = EXCLUDED.author_type, author_association = EXCLUDED.author_association,
        body_sha256 = EXCLUDED.body_sha256, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at,
-       closed_at = EXCLUDED.closed_at, synced_at = now()`,
+       closed_at = EXCLUDED.closed_at, issue_type = EXCLUDED.issue_type, reactions = EXCLUDED.reactions,
+       comments = EXCLUDED.comments, synced_at = now()`,
     [
       repositoryId,
       i.number,
@@ -52,6 +56,9 @@ async function upsertIssue(pool: Pool, repositoryId: number, i: Issue): Promise<
       i.created_at,
       i.updated_at,
       i.closed_at,
+      i.type?.name ?? null,
+      i.reactions?.total_count ?? 0,
+      i.comments ?? 0,
     ],
   );
 }

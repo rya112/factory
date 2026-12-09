@@ -139,3 +139,24 @@ describe('plan 003: the GitHub API is reached only through server/src/github/', 
     assert.ok(readFileSync(join(REPO, 'server/src/github/client.ts'), 'utf8').includes('api.github.com'));
   });
 });
+
+describe('plan 004: git is the only other channel to GitHub, and it lives in github/checkout.ts', () => {
+  const CHECKOUT = `server${sep}src${sep}github${sep}checkout.ts`;
+  // pg_dump for the backup before migrations (plan 001): the only other process the Factory starts.
+  const MIGRATE_CLI = `server${sep}src${sep}db${sep}migrate-cli.ts`;
+  const spawnsProcess = (src: string) => /['"]node:child_process['"]|['"]child_process['"]/.test(src);
+  test('only checkout.ts (and the pg_dump backup) starts processes; only the client hands out a raw token (contentsReadToken)', () => {
+    const procs = serverSources()
+      .filter(({ rel, src }) => rel !== CHECKOUT && rel !== MIGRATE_CLI && spawnsProcess(src))
+      .map(({ rel }) => rel);
+    assert.deepEqual(procs, []);
+    const tokenUsers = serverSources()
+      .filter(({ rel, src }) => rel !== CHECKOUT && !rel.endsWith(`github${sep}client.ts`) && src.includes('contentsReadToken'))
+      .map(({ rel }) => rel);
+    assert.deepEqual(tokenUsers, []);
+  });
+
+  test('positive control: checkout.ts does start git', () => {
+    assert.ok(spawnsProcess(readFileSync(join(REPO, 'server/src/github/checkout.ts'), 'utf8')));
+  });
+});

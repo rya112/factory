@@ -24,6 +24,7 @@ RUN npm ci --omit=dev --workspace server --include-workspace-root=false --no-aud
 # --- runtime -------------------------------------------------------------------
 FROM ${NODE_IMAGE}
 # pg_dump must match the server major version (Postgres 18): client from the PGDG repository.
+# git: read-only shallow checkouts of the managed repositories, read by the triage (plan 004).
 RUN apt-get update \
  && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
@@ -31,7 +32,7 @@ RUN apt-get update \
  && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc \
  && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
  && apt-get update \
- && apt-get install -y --no-install-recommends postgresql-client-18 \
+ && apt-get install -y --no-install-recommends postgresql-client-18 git \
  && apt-get purge -y curl gnupg && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/* \
  # No package manager in the final image.
@@ -45,7 +46,7 @@ COPY --from=server-deps /app/node_modules node_modules
 COPY server/package.json server/
 COPY server/src server/src
 COPY --from=web-build /app/web/dist web/dist
-RUN install -d -o node -g node /backups
+RUN install -d -o node -g node /backups /var/lib/factory/checkouts
 
 USER node
 EXPOSE 8080
