@@ -1,11 +1,13 @@
 // GitHub jobs (plan 003): discovery of installations/repositories (hourly and at startup, RQ-5),
 // polling of enabled repositories (checked every minute; each repository is polled when its
 // interval has passed, RQ-6), webhook deliveries (every minute, RQ-11) and the hourly
-// reconciliation (RQ-13), which waits while the quota is below the reserve (RQ-14).
+// reconciliation (RQ-13), which waits while the quota is below the reserve (RQ-14). The
+// reconciliation also recreates missing factory:* labels (plan 004, RQ-2).
 
 import type pino from 'pino';
 import type { Pool } from '../db/pool.ts';
 import type { GitHubClient } from '../github/client.ts';
+import { ensureLabels } from '../github/labels.ts';
 import { reconcilableRepositories, reconcileRepository } from '../github/reconcile.ts';
 import { discover } from '../github/repos.ts';
 import { dueRepositories, pollRepository } from '../github/sync.ts';
@@ -47,8 +49,17 @@ export async function runReconcile(pool: Pool, client: GitHubClient, log: pino.L
   for (const repo of await reconcilableRepositories(pool)) {
     try {
       const r = await reconcileRepository(pool, client, repo);
-      if (r.deferred) log.warn({ repo: r.repo }, 'github reconcile deferred: installation quota below the reserve');
-      else log.info(r, 'github reconcile');
+      if (r.deferred) {
+        log.warn({ repo: r.repo }, 'github reconcile deferred: installation quota below the reserve');
+        continue;
+      }
+      log.info(r, 'github reconcile');
+      try {
+        const created = await ensureLabels(pool, client, repo);
+        if (created.length) log.info({ repo: r.repo, created }, 'github labels created');
+      } catch (err) {
+        log.warn({ repo: r.repo, err: (err as Error).message }, 'github labels could not be checked');
+      }
     } catch (err) {
       log.warn({ repo: `${repo.owner}/${repo.name}`, err: (err as Error).message }, 'github reconcile failed');
     }

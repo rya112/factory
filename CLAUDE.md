@@ -29,6 +29,9 @@ server/                 API (Fastify) + worker (pg-boss) + migrações. TypeScri
     repos.ts / sync.ts  descoberta, cadastro (com checagem da proteção da branch padrão) e polling
     webhook.ts          webhook opcional: HMAC, só metadados gravados; o worker transforma entregas em polling/descoberta
     reconcile.ts        reconciliação de hora em hora (GraphQL de leitura) e reserva de cota de 10%
+    labels.ts           rótulos factory:* (criados se faltarem; existentes nunca alterados)
+    checkout.ts         checkout raso e somente leitura da branch padrão (git), lido pela triagem
+  src/workflow/         estados da issue e transição segura (relê no GitHub antes de escrever); sem Fastify nem SDK
   src/cli/repos.ts      cadastro de repositórios por linha de comando (até existir a interface)
   src/db/               pool (com a barreira de testes), migrador, CLI de migração, migrations/NNNN_nome.sql
   src/jobs/             handlers de jobs da fila (heartbeat, execuções presas, retenção)
@@ -45,13 +48,14 @@ spikes/sdk-permissions/ registro histórico do spike de permissões (RESULTS.md)
 2. **Toda rota é privada.** Rota pública exige `config: { public: true }` **e** entrada em `PUBLIC_ROUTES` (`src/http/app.ts`).
 3. **Nunca afrouxe o request-guard** (allowlist de Host e Origin, Origin obrigatória em método que altera, sem credencial na query; a única exceção é `POST /webhooks/github`, autenticada por HMAC, e `buildApp` recusa `signedWebhook` em qualquer outra rota) nem a CSP (sem `unsafe-inline`/`unsafe-eval`; nada de `style=` inline nos componentes).
 4. **Migrações:** só arquivos novos `NNNN_nome.sql`; **nunca edite** uma migração já publicada (o checksum acusa). Aplicadas só por `npm run migrate`.
-5. **GitHub só pelo `GitHubClient`**, e só com as operações de `OPERATIONS`. Operação nova = entrada nova na lista, com teste; nunca uma função genérica de requisição. GraphQL só com as consultas fixas de leitura do cliente (nada de `mutation`). Nenhuma operação de merge, nem de push ou escrita na branch padrão. Tokens de instalação são pedidos com as permissões mínimas do uso. O guardrail falha se `api.github.com` aparecer fora de `server/src/github/`.
+5. **GitHub só pelo `GitHubClient`**, e só com as operações de `OPERATIONS`. Operação nova = entrada nova na lista, com teste; nunca uma função genérica de requisição. GraphQL só com as consultas fixas de leitura do cliente (nada de `mutation`). Nenhuma operação de merge, nem de push ou escrita na branch padrão. Escrita só em comentários e rótulos `factory:*` de issues, e só pela transição segura (`src/workflow/transition.ts`). Tokens de instalação são pedidos com as permissões mínimas do uso; os de escrita e o do checkout, restritos ao repositório. O único outro canal é o `git` de `github/checkout.ts` (só leitura, token só pelo ambiente, sem hooks, symlinks como arquivo); o guardrail falha se outro arquivo iniciar processos. O guardrail falha se `api.github.com` aparecer fora de `server/src/github/`.
 6. **Auditoria é só de inserção:** `audit_events` só recebe `INSERT` (use `recordAudit`); o banco recusa `UPDATE`, `TRUNCATE` e `DELETE` fora do job de retenção. Não remova o trigger.
 7. **Testes nunca tocam dados reais:** use `createTestDb()`; a barreira em `db/pool.ts` recusa outro banco com `NODE_ENV=test`. Não a contorne.
-8. **Configuração nova** entra em `src/config/config.ts` (validada, mensagem sem o valor) e em `.env.example`. Exceções: configuração da IA fica em `src/agent/config.ts` (regra 1) e a da GitHub App em `src/github/config.ts` (chave privada só por arquivo), com as mesmas exigências.
+8. **Configuração nova** entra em `src/config/config.ts` (validada, mensagem sem o valor) e em `.env.example`. Exceções: configuração da IA fica em `src/agent/config.ts` (regra 1) e a da GitHub App e do checkout em `src/github/config.ts` (chave privada só por arquivo), com as mesmas exigências.
 9. **Segredos nunca em log**, URL ou mensagem de erro. Campos sensíveis novos entram em `REDACT_PATHS`.
 10. **Dependência nova** só com justificativa no PR; versões exatas.
 11. Cores da interface só pelos tokens de `tokens.css`; textos da interface em inglês.
+12. **Texto publicado no GitHub é sempre montado pelo Factory** a partir de campos curtos e saneados; nunca publique o texto livre do modelo. Rótulo aplicado por terceiros no GitHub nunca vale como decisão humana (ex.: `factory:ready` não é o portão 1).
 
 ## Receita de feature
 

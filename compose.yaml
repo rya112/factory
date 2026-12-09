@@ -58,7 +58,8 @@ services:
     <<: *app
     command: [node, server/src/worker.ts]
     # GitHub App private key (plan 003): only the worker sees ./secrets, read-only.
-    volumes: ["./secrets:/run/factory-secrets:ro"]
+    # Read-only checkouts of the managed repositories (plan 004): only the worker has them.
+    volumes: ["./secrets:/run/factory-secrets:ro", "checkouts:/var/lib/factory/checkouts"]
     networks: [backend, egress]
     depends_on:
       migrate: { condition: service_completed_successfully }
@@ -71,3 +72,4 @@ networks:
 volumes:
   db-data: {}
   backups: {}
+  checkouts: {}

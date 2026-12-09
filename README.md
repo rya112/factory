@@ -46,13 +46,13 @@ Sem chave, o Factory funciona, mas recusa toda tarefa de IA. Para ligar, coloque
 
 ### Conectar o GitHub
 
-O Factory usa uma **GitHub App** própria (sua), nunca um token pessoal. Nesta etapa ela só **lê**.
+O Factory usa uma **GitHub App** própria (sua), nunca um token pessoal. Ela lê o repositório e só **escreve** rótulos `factory:*` e comentários nas issues; nunca código, branches ou PRs.
 
 1. Abra **https://github.com/settings/apps/new** e preencha:
    - **GitHub App name:** um nome único, ex.: `factory-seu-usuario`;
    - **Homepage URL:** `http://localhost:8080`;
    - **Webhook:** desmarque **Active** (o Factory busca as novidades sozinho a cada 2 minutos);
-   - **Repository permissions**, todas **Read-only**: `Checks`, `Contents`, `Issues`, `Metadata`, `Pull requests`. Nenhuma outra permissão;
+   - **Repository permissions**: `Issues` **Read and write**; `Checks`, `Contents`, `Metadata` e `Pull requests` **Read-only**. Nenhuma outra permissão;
    - **Where can this GitHub App be installed?** `Only on this account`.
 2. Clique em **Create GitHub App**. Anote o **App ID** que aparece no topo.
 3. Na mesma página, em **Private keys**, clique em **Generate a private key**. O navegador baixa um arquivo `.pem`.
@@ -75,6 +75,10 @@ O Factory usa uma **GitHub App** própria (sua), nunca um token pessoal. Nesta e
    docker compose run --rm worker node server/src/cli/repos.ts enable seu-usuario/seu-repositorio
    ```
    Para parar de sincronizar um repositório: `... repos.ts disable seu-usuario/seu-repositorio`.
+
+   Ao ligar, o Factory cria no repositório os rótulos que usa (`factory:triaged`, `factory:needs-info`, `factory:ready`, `factory:rejected`, `factory:sensitive`, `factory:p0` a `factory:p3`). Rótulo que já existe não é alterado.
+
+> **App criada antes, só com leitura?** Na página da App, em **Permissions & events**, mude `Issues` para **Read and write** e salve. Depois aceite a mudança em **Settings → Applications → Installed GitHub Apps → (a App) → Review request**. Até aceitar, o Factory continua sincronizando e avisa que não conseguiu criar os rótulos; ele tenta de novo a cada hora.
 
 Além do polling a cada 2 minutos, o Factory faz uma **reconciliação de hora em hora**: confere as issues e PRs abertos e corrige o que escapou (issue fechada, apagada ou transferida). Quando a cota da API de uma instalação fica abaixo de 10%, a reconciliação espera; o polling continua, porque resposta sem mudança não gasta cota.
 

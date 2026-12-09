@@ -1,9 +1,16 @@
-// Plan 003, RQ-2, RQ-3, RQ-4: GitHub client against the fake API (no network, no database).
+// Plan 003, RQ-2, RQ-3, RQ-4 and plan 004, RQ-1: GitHub client against the fake API (no network,
+// no database).
 
 import assert from 'node:assert/strict';
 import { verify } from 'node:crypto';
 import { after, afterEach, before, describe, test } from 'node:test';
-import { appJwt, READ_ONLY_PERMISSIONS, TOKEN_REFRESH_MARGIN_MS } from '../../src/github/app-auth.ts';
+import {
+  appJwt,
+  CONTENTS_READ_PERMISSIONS,
+  ISSUES_WRITE_PERMISSIONS,
+  READ_ONLY_PERMISSIONS,
+  TOKEN_REFRESH_MARGIN_MS,
+} from '../../src/github/app-auth.ts';
 import { GitHubClient, GitHubError, GRAPHQL_QUERIES, itemStatesQuery, OPERATIONS } from '../../src/github/client.ts';
 import { MAX_RETRIES, quotaBelowReserve } from '../../src/github/rate-limit.ts';
 import { type FakeGitHub, type FakeIssue, startFakeGitHub, testKeys } from './support/fake-github.ts';
@@ -90,11 +97,32 @@ describe('GitHub client', () => {
   });
 
   describe('RQ-3: closed list of operations', () => {
-    test('every operation is a GET, except the token exchange and read-only GraphQL', () => {
-      const writes = Object.entries(OPERATIONS)
+    test('the only writes are comments and labels on issues, all marked write; plus token exchange and read-only GraphQL', () => {
+      const nonGet = Object.entries(OPERATIONS)
         .filter(([, d]) => d.method !== 'GET')
         .map(([n]) => n);
-      assert.deepEqual(writes, ['createInstallationToken', 'graphql']);
+      assert.deepEqual(nonGet.sort(), [
+        'addIssueLabels',
+        'createInstallationToken',
+        'createIssueComment',
+        'createLabel',
+        'graphql',
+        'removeIssueLabel',
+      ]);
+      const marked = Object.entries(OPERATIONS)
+        .filter(([, d]) => 'write' in d && d.write)
+        .map(([n]) => n);
+      assert.deepEqual(marked.sort(), ['addIssueLabels', 'createIssueComment', 'createLabel', 'removeIssueLabel']);
+      for (const name of marked) {
+        const d = OPERATIONS[name as keyof typeof OPERATIONS];
+        assert.match(d.path, /^\/repos\/\{owner\}\/\{repo\}\/(labels|issues\/\{issue_number\}\/(comments|labels(\/\{label\})?))$/, name);
+      }
+      // Nothing that closes, edits or deletes an issue, merges, or touches code or branches.
+      for (const d of Object.values(OPERATIONS)) {
+        assert.doesNotMatch(d.path, /merge|contents|git\/|pulls|branches\/\{branch\}\/protection/);
+        assert.notEqual(d.method as string, 'PATCH');
+        assert.notEqual(d.method as string, 'PUT');
+      }
     });
 
     test('GraphQL sends only fixed queries, never a mutation or subscription', () => {
@@ -112,14 +140,22 @@ describe('GitHub client', () => {
     test('the client has no generic request method', () => {
       const methods = Object.getOwnPropertyNames(GitHubClient.prototype).filter((m) => m !== 'constructor');
       assert.deepEqual(methods.sort(), [
+        'addIssueLabels',
+        'contentsReadToken',
+        'createIssueComment',
+        'createLabel',
         'getBranch',
         'getBranchRules',
+        'getIssue',
         'getRepository',
         'itemStates',
         'listInstallationRepos',
         'listInstallations',
+        'listIssueComments',
         'listIssues',
         'listOpenItems',
+        'listRepoLabels',
+        'removeIssueLabel',
       ]);
     });
 
@@ -134,6 +170,105 @@ describe('GitHub client', () => {
         await assert.rejects(c.getRepository(11, owner, repo), /invalid path parameter/, `${owner}/${repo}`);
       }
       await assert.rejects(c.getBranch(11, 'acme', 'api', '../../../x'), /invalid path parameter/);
+    });
+  });
+
+  describe('plan 004, RQ-1: issue reads and writes', () => {
+    afterEach(() => {
+      gh.repo('acme', 'api').issues = issues(250);
+      gh.repo('acme', 'api').labels = [];
+    });
+
+    test('writes use a token with exactly issues: write + metadata: read; reads keep the read-only token', async () => {
+      const c = client();
+      gh.tokenRequests.length = 0;
+      await c.getIssue(11, 'acme', 'api', 1);
+      await c.addIssueLabels(11, 'acme', 'api', 1, ['factory:triaged']);
+      await c.removeIssueLabel(11, 'acme', 'api', 1, 'factory:triaged');
+      await c.createIssueComment(11, 'acme', 'api', 1, 'hello');
+      await c.createLabel(11, 'acme', 'api', { name: 'factory:ready', color: '0e8a16', description: 'x' });
+      await c.listIssues(11, 'acme', 'api', 1);
+      assert.deepEqual(
+        gh.tokenRequests.map((t) => [t.permissions, t.repositories]),
+        [
+          [READ_ONLY_PERMISSIONS, undefined],
+          [ISSUES_WRITE_PERMISSIONS, ['api']],
+        ],
+        'one read-only token, one write token restricted to the repository, both reused',
+      );
+      assert.deepEqual(ISSUES_WRITE_PERMISSIONS, { metadata: 'read', issues: 'write' });
+      // Another repository gets its own write token, never the first one.
+      await assert.rejects(c.addIssueLabels(11, 'acme', 'web', 1, ['factory:triaged']), /HTTP 404/);
+      assert.deepEqual(gh.tokenRequests.at(-1)?.repositories, ['web']);
+    });
+
+    test('the checkout token can only read contents', async () => {
+      gh.tokenRequests.length = 0;
+      const token = await client().contentsReadToken(11, 'api');
+      assert.match(token, /^ghs_/);
+      assert.deepEqual(gh.tokenRequests[0]?.permissions, CONTENTS_READ_PERMISSIONS);
+      assert.deepEqual(gh.tokenRequests[0]?.repositories, ['api']);
+      assert.deepEqual(CONTENTS_READ_PERMISSIONS, { metadata: 'read', contents: 'read' });
+    });
+
+    test('labels and comments round-trip; removing a label the issue lacks is not an error', async () => {
+      const c = client();
+      await c.addIssueLabels(11, 'acme', 'api', 2, ['factory:triaged']);
+      assert.deepEqual(
+        (await c.getIssue(11, 'acme', 'api', 2)).labels.map((l) => (typeof l === 'string' ? l : l.name)),
+        ['factory:triaged'],
+      );
+      assert.equal(await c.removeIssueLabel(11, 'acme', 'api', 2, 'factory:triaged'), true);
+      assert.equal(await c.removeIssueLabel(11, 'acme', 'api', 2, 'factory:triaged'), false);
+      const posted = await c.createIssueComment(11, 'acme', 'api', 2, 'Which version?');
+      assert.ok(posted.id > 0);
+      const comments = await c.listIssueComments(11, 'acme', 'api', 2);
+      assert.deepEqual(
+        comments.map((x) => x.body),
+        ['Which version?'],
+      );
+    });
+
+    test('creating a label that exists is not an error and does not change it', async () => {
+      const api = gh.repo('acme', 'api');
+      api.labels = [{ name: 'factory:ready', color: '123456', description: 'mine' }];
+      const created = await client().createLabel(11, 'acme', 'api', { name: 'factory:ready', color: '0e8a16', description: 'x' });
+      assert.equal(created, false);
+      assert.deepEqual(api.labels, [{ name: 'factory:ready', color: '123456', description: 'mine' }]);
+      assert.deepEqual(
+        (await client().listRepoLabels(11, 'acme', 'api')).map((l) => l.name),
+        ['factory:ready'],
+      );
+    });
+
+    test('only factory:* labels can be written', async () => {
+      const c = client();
+      const before = gh.calls.length;
+      await assert.rejects(c.addIssueLabels(11, 'acme', 'api', 1, ['bug']), /only factory:\* labels/);
+      await assert.rejects(c.addIssueLabels(11, 'acme', 'api', 1, ['factory:ok', 'wontfix']), /only factory:\* labels/);
+      await assert.rejects(c.addIssueLabels(11, 'acme', 'api', 1, []), /between 1 and 10/);
+      await assert.rejects(c.removeIssueLabel(11, 'acme', 'api', 1, 'bug'), /invalid path parameter label/);
+      await assert.rejects(c.removeIssueLabel(11, 'acme', 'api', 1, 'factory:../../x'), /invalid path parameter label/);
+      await assert.rejects(c.createLabel(11, 'acme', 'api', { name: 'security', color: 'ffffff', description: '' }), /only factory/);
+      await assert.rejects(c.createLabel(11, 'acme', 'api', { name: 'factory:x', color: 'red', description: '' }), /color/);
+      await assert.rejects(c.createIssueComment(11, 'acme', 'api', 1, '   '), /1 to 65536/);
+      await assert.rejects(c.createIssueComment(11, 'acme', 'api', 1, 'x'.repeat(65_537)), /1 to 65536/);
+      await assert.rejects(c.getIssue(11, 'acme', 'api', 0), /invalid path parameter issue_number/);
+      await assert.rejects(c.getIssue(11, 'acme', 'api', 1.5), /invalid path parameter issue_number/);
+      assert.equal(gh.calls.length, before, 'nothing reached GitHub');
+    });
+
+    test('without Issues: write granted, writes fail and reads keep working', async () => {
+      const inst = gh.installations[0];
+      assert.ok(inst);
+      inst.issuesWrite = false;
+      try {
+        const c = client();
+        await assert.rejects(c.addIssueLabels(11, 'acme', 'api', 1, ['factory:triaged']), /HTTP 422/);
+        assert.equal((await c.getIssue(11, 'acme', 'api', 1)).number, 1);
+      } finally {
+        inst.issuesWrite = undefined;
+      }
     });
   });
 

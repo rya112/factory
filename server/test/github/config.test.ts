@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { describe, test } from 'node:test';
 import { ConfigError } from '../../src/config/config.ts';
-import { DEFAULT_POLL_SECONDS, loadGitHubConfig } from '../../src/github/config.ts';
+import { DEFAULT_CHECKOUT_DIR, DEFAULT_CHECKOUT_MAX_MB, DEFAULT_POLL_SECONDS, loadGitHubConfig } from '../../src/github/config.ts';
 import { testKeys } from './support/fake-github.ts';
 
 const pem = testKeys().privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
@@ -21,6 +21,12 @@ describe('plan 003 RQ-1: GitHub App configuration', () => {
     const c = loadGitHubConfig({}, read);
     assert.equal(c.app, undefined);
     assert.equal(c.pollSeconds, DEFAULT_POLL_SECONDS);
+    assert.deepEqual(c.checkout, { dir: DEFAULT_CHECKOUT_DIR, maxBytes: DEFAULT_CHECKOUT_MAX_MB * 1024 * 1024 });
+  });
+
+  test('plan 004 RQ-6: checkout directory and size limit', () => {
+    const c = loadGitHubConfig({ GITHUB_CHECKOUT_DIR: '/data/checkouts', GITHUB_CHECKOUT_MAX_MB: '50' }, read);
+    assert.deepEqual(c.checkout, { dir: '/data/checkouts', maxBytes: 50 * 1024 * 1024 });
   });
 
   test('valid id and key file', () => {
@@ -38,6 +44,9 @@ describe('plan 003 RQ-1: GitHub App configuration', () => {
     ['file is not a key', { GITHUB_APP_ID: '1', GITHUB_APP_PRIVATE_KEY_FILE: '/run/not-a-key.pem' }],
     ['EC key instead of RSA', { GITHUB_APP_ID: '1', GITHUB_APP_PRIVATE_KEY_FILE: '/run/ec.pem' }],
     ['poll interval too short', { GITHUB_POLL_SECONDS: '5' }],
+    ['relative checkout directory', { GITHUB_CHECKOUT_DIR: 'checkouts' }],
+    ['checkout limit not a number', { GITHUB_CHECKOUT_MAX_MB: 'lots' }],
+    ['checkout limit too small', { GITHUB_CHECKOUT_MAX_MB: '1' }],
   ];
   for (const [name, env] of invalid) {
     test(`refused: ${name}`, () => {

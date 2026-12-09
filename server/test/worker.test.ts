@@ -55,7 +55,11 @@ describe('plan 003: worker with the GitHub App configured', { skip: skipWithoutD
     const gh = await startFakeGitHub([{ id: 7, account: 'acme', repos: [{ id: 70, owner: 'acme', name: 'api' }] }]);
     const { boss, github } = await startWorker(db.url, pino({ level: 'silent' }), {
       agent: loadAgentConfig({}),
-      github: { app: { appId: gh.appId, privateKey: gh.privateKey }, pollSeconds: 120 },
+      github: {
+        app: { appId: gh.appId, privateKey: gh.privateKey },
+        pollSeconds: 120,
+        checkout: { dir: '/var/lib/factory/checkouts', maxBytes: 1 },
+      },
       githubBaseUrl: gh.url,
     });
     try {
