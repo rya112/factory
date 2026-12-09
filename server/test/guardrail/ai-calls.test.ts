@@ -156,6 +156,24 @@ describe('plan 004: git is the only other channel to GitHub, and it lives in git
     assert.deepEqual(tokenUsers, []);
   });
 
+  test('#14: issue writes only through the safe transition; labels created only by labels.ts', () => {
+    const TRANSITION = `server${sep}src${sep}workflow${sep}transition.ts`;
+    const LABELS_FILE = `server${sep}src${sep}github${sep}labels.ts`;
+    const CLIENT = `server${sep}src${sep}github${sep}client.ts`;
+    const calls = (src: string, op: string) => new RegExp(`\\.${op}\\(`).test(src);
+    const found: string[] = [];
+    for (const { rel, src } of serverSources()) {
+      if (rel === CLIENT) continue;
+      for (const op of ['createIssueComment', 'addIssueLabels', 'removeIssueLabel']) {
+        if (rel !== TRANSITION && calls(src, op)) found.push(`${rel}: ${op}`);
+      }
+      if (rel !== LABELS_FILE && calls(src, 'createLabel')) found.push(`${rel}: createLabel`);
+    }
+    assert.deepEqual(found, []);
+    // Positive control.
+    assert.ok(calls(readFileSync(join(REPO, 'server/src/workflow/transition.ts'), 'utf8'), 'createIssueComment'));
+  });
+
   test('positive control: checkout.ts does start git', () => {
     assert.ok(spawnsProcess(readFileSync(join(REPO, 'server/src/github/checkout.ts'), 'utf8')));
   });

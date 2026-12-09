@@ -11,6 +11,7 @@ import { GITHUB_DISCOVER_QUEUE, GITHUB_POLL_QUEUE } from '../src/jobs/github.ts'
 import { HEARTBEAT_QUEUE } from '../src/jobs/heartbeat.ts';
 import { RETENTION_QUEUE } from '../src/jobs/retention.ts';
 import { STALE_RUNS_QUEUE } from '../src/jobs/stale-runs.ts';
+import { TRIAGE_QUEUE } from '../src/jobs/triage.ts';
 import { startWorker } from '../src/worker.ts';
 import { startFakeGitHub } from './github/support/fake-github.ts';
 import { createTestDb, skipWithoutDb } from './support/test-db.ts';
@@ -70,6 +71,8 @@ describe('plan 003: worker with the GitHub App configured', { skip: skipWithoutD
           schedules.some((s) => s.name === q),
           `${q} scheduled`,
         );
+      // Plan 004: the triage needs the AI key too; without it the job is not scheduled.
+      assert.ok(!schedules.some((s) => s.name === TRIAGE_QUEUE), 'triage scheduled without an API key');
       const deadline = Date.now() + 20_000;
       let repos = 0;
       while (Date.now() < deadline && repos === 0) {

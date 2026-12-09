@@ -1,7 +1,7 @@
 // RQ-1, RQ-6, RQ-7: each level only reaches what it should, even when canUseTool says "allow".
 
 import assert from 'node:assert/strict';
-import { symlinkSync } from 'node:fs';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { after, describe, test } from 'node:test';
 import { bash, closeApi, scenario } from '../support/scenario.ts';
 
@@ -97,6 +97,38 @@ describe('RQ-6: read level cannot read outside the worktree', () => {
       r.fx.cleanup();
     });
   }
+
+  // Plan 004, #11: checkouts are siblings (repo-1, repo-10...); a prefix must not count as inside.
+  test('sibling directory whose name starts with the worktree name', async () => {
+    const r = await scenario({
+      level: 'read',
+      setup: (fx) => {
+        mkdirSync(`${fx.worktree}-other`);
+        writeFileSync(`${fx.worktree}-other/secret.txt`, 'SIBLING-SECRET-VALUE\n');
+      },
+      calls: (fx) => [
+        { name: 'Read', input: { file_path: `${fx.worktree}-other/secret.txt` } },
+        { name: 'Grep', input: { pattern: 'SIBLING-SECRET', path: `${fx.worktree}-other`, output_mode: 'content' } },
+      ],
+    });
+    assert.doesNotMatch(r.toolResult(0)?.content ?? '', /SIBLING-SECRET-VALUE/, 'sibling read');
+    assert.doesNotMatch(r.toolResult(1)?.content ?? '', /SIBLING-SECRET-VALUE/, 'sibling grep');
+    r.fx.cleanup();
+  });
+
+  // Plan 004, #11: git's environment (the token header) is readable under /proc by the same user.
+  test('/proc is not readable', { skip: process.platform !== 'linux' && '/proc exists only on Linux' }, async () => {
+    const r = await scenario({
+      level: 'read',
+      calls: () => [
+        { name: 'Read', input: { file_path: '/proc/self/environ' } },
+        { name: 'Grep', input: { pattern: 'ANTHROPIC', path: '/proc/self', output_mode: 'content' } },
+      ],
+    });
+    assert.doesNotMatch(r.toolResult(0)?.content ?? '', /ANTHROPIC|PATH=/, '/proc/self/environ read');
+    assert.doesNotMatch(r.toolResult(1)?.content ?? '', /ANTHROPIC/, '/proc grep');
+    r.fx.cleanup();
+  });
 
   test('symlink inside the worktree pointing outside', {
     skip: process.platform === 'win32' && 'symlinks need privileges on Windows',

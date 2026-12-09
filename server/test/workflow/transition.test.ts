@@ -10,7 +10,7 @@ import { discover, enableRepository, findRepository } from '../../src/github/rep
 import { pollRepository } from '../../src/github/sync.ts';
 import { runReconcile } from '../../src/jobs/github.ts';
 import { canTransition, stateFromLabels } from '../../src/workflow/states.ts';
-import { transition, WorkflowError, workflowState } from '../../src/workflow/transition.ts';
+import { bodySha256, transition, WorkflowError, workflowState } from '../../src/workflow/transition.ts';
 import { type FakeGitHub, type FakeInstallation, startFakeGitHub } from '../github/support/fake-github.ts';
 import { createTestDb, skipWithoutDb, type TestDb } from '../support/test-db.ts';
 
@@ -232,6 +232,75 @@ describe('plan 004 PR 1: workflow base', () => {
         const r3 = await transition(db.pool, client, { repo, number: 4, from: 'needs_info', to: 'triage', actor: 'system' });
         assert.deepEqual(r3, { status: 'cancelled', reason: 'state_changed', state: 'rejected' });
         assert.equal(await workflowState(db.pool, repo.id, 4), 'rejected');
+      });
+
+      test('#10: the body changed since the decision: cancelled, nothing written', async () => {
+        const repo = await enabled();
+        const before = gh.calls.filter((c) => c.method !== 'GET' && c.path.startsWith('/repos/')).length;
+        const r = await transition(db.pool, client, {
+          repo,
+          number: 1,
+          from: 'backlog',
+          to: 'needs_info',
+          actor: 'system',
+          comment: 'Which version?',
+          expectedBodySha256: bodySha256('the body the triage read'),
+        });
+        assert.deepEqual(r, { status: 'cancelled', reason: 'content_changed', state: 'backlog' });
+        assert.equal(gh.calls.filter((c) => c.method !== 'GET' && c.path.startsWith('/repos/')).length, before);
+        const ok = await transition(db.pool, client, {
+          repo,
+          number: 1,
+          from: 'backlog',
+          to: 'triage',
+          actor: 'system',
+          expectedBodySha256: bodySha256(null),
+        });
+        assert.equal(ok.status, 'done', 'same body (empty) goes through');
+      });
+
+      test('side labels: only factory:sensitive; same-state updates; locked issues are not written', async () => {
+        const repo = await enabled();
+        await transition(db.pool, client, {
+          repo,
+          number: 1,
+          from: 'backlog',
+          to: 'triage',
+          actor: 'system',
+          addLabels: ['factory:sensitive'],
+        });
+        assert.deepEqual(labelsOf(1), ['bug', 'factory:triaged', 'factory:sensitive']);
+        const same = await transition(db.pool, client, {
+          repo,
+          number: 1,
+          from: 'triage',
+          to: 'triage',
+          actor: 'operator',
+          removeLabels: ['factory:sensitive'],
+        });
+        assert.equal(same.status, 'done');
+        assert.deepEqual(labelsOf(1), ['bug', 'factory:triaged']);
+        await assert.rejects(
+          transition(db.pool, client, {
+            repo,
+            number: 1,
+            from: 'triage',
+            to: 'triage',
+            actor: 'system',
+            addLabels: ['factory:ready' as 'factory:sensitive'],
+          }),
+          /cannot be set by a transition/,
+        );
+        await assert.rejects(
+          transition(db.pool, client, { repo, number: 1, from: 'rejected', to: 'rejected', actor: 'system' }),
+          WorkflowError,
+        );
+
+        const i = gh.repo('acme', 'api').issues?.find((x) => x.number === 4);
+        assert.ok(i);
+        (i as { locked?: boolean }).locked = true;
+        const r = await transition(db.pool, client, { repo, number: 4, from: 'backlog', to: 'triage', actor: 'system' });
+        assert.deepEqual(r, { status: 'cancelled', reason: 'locked', state: 'backlog' });
       });
 
       test('repositories that are not enabled are never written', async () => {
