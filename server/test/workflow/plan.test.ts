@@ -10,7 +10,7 @@ import { discover, enableRepository, findRepository, type RepositoryRow } from '
 import { pollRepository } from '../../src/github/sync.ts';
 import { runPlanGate } from '../../src/jobs/plans.ts';
 import { buildPlanOpenedComment, buildPlanPullRequest } from '../../src/workflow/comment.ts';
-import { checkPlanReviews } from '../../src/workflow/plan-gate.ts';
+import { checkPlanReviews, confirmPlanGate, MAX_GATE_FAILURES } from '../../src/workflow/plan-gate.ts';
 import { abandonPlan, livePlan, planNames, planSlug, publishPlan, startPlan } from '../../src/workflow/plan-publish.ts';
 import { canTransition, stateFromLabels } from '../../src/workflow/states.ts';
 import { transition, WorkflowError, workflowState } from '../../src/workflow/transition.ts';
@@ -18,6 +18,7 @@ import { triageIssue } from '../../src/workflow/triage.ts';
 import { DEFAULT_HEAD, type FakeGitHub, type FakeInstallation, startFakeGitHub } from '../github/support/fake-github.ts';
 import { createTestDb, skipWithoutDb, type TestDb } from '../support/test-db.ts';
 
+const OWNER = 'Alice'; // FACTORY_OWNER; the fake merges as 'alice' (logins compare case-insensitively)
 const DOC = '# Plan for #1\n\n## Steps\n\n1. Do it.\n';
 
 function world(rules: string[] = ['pull_request']): FakeInstallation[] {
@@ -76,6 +77,7 @@ describe('plan 005 PR 1: plans and gate 2', () => {
     assert.match(pr.title, /^Plan for #1: /);
     assert.doesNotMatch(pr.body, /\b(close[sd]?|fix(es|ed)?|resolve[sd]?)\s+#\d/i);
     assert.match(pr.body, /written with AI/);
+    assert.doesNotMatch(pr.body, /read by the Factory/, 'review rounds do not exist yet');
     assert.match(buildPlanOpenedComment(5), /#5/);
     assert.throws(() => buildPlanOpenedComment(0));
   });
@@ -219,7 +221,7 @@ describe('plan 005 PR 1: plans and gate 2', () => {
       await pollRepository(db.pool, client, repo);
       const reads = gh.calls.filter((c) => c.path.endsWith(`/pulls/${r.prNumber}`)).length;
       assert.deepEqual(
-        (await checkPlanReviews(db.pool, client, repo)).map((o) => o.result),
+        (await checkPlanReviews(db.pool, client, repo, { owner: OWNER })).map((o) => o.result),
         ['open'],
       );
       assert.equal(gh.calls.filter((c) => c.path.endsWith(`/pulls/${r.prNumber}`)).length, reads);
@@ -229,7 +231,7 @@ describe('plan 005 PR 1: plans and gate 2', () => {
         content: `${DOC}\nedited by a human\n`,
       });
       await pollRepository(db.pool, client, repo);
-      assert.equal(await runPlanGate(db.pool, client, pino({ level: 'silent' })), 1);
+      assert.equal(await runPlanGate(db.pool, client, OWNER, pino({ level: 'silent' })), 1);
       assert.equal(await workflowState(db.pool, repo.id, 1), 'plan_approved');
       assert.ok(issue(1)?.labels?.includes('factory:plan-approved'));
       assert.match(issue(1)?.comments?.at(-1)?.body ?? '', new RegExp(merge.slice(0, 12)));
@@ -237,10 +239,10 @@ describe('plan 005 PR 1: plans and gate 2', () => {
       assert.equal(p.state, 'approved');
       assert.equal(p.merge_commit_sha, merge);
       assert.notEqual(p.approved_blob_sha, p.blob_sha);
-      assert.equal((await audit('workflow.plan.approved'))[0]?.editedByHuman, true);
+      assert.equal((await audit('workflow.plan.approved'))[0]?.editedInPr, true);
       assert.equal(issue(1)?.state ?? 'open', 'open', 'the issue is never closed by the plan');
       // Nothing more to do.
-      assert.equal(await runPlanGate(db.pool, client, pino({ level: 'silent' })), 0);
+      assert.equal(await runPlanGate(db.pool, client, OWNER, pino({ level: 'silent' })), 0);
     });
 
     test('RQ-5: closed without merge -> ready, plan closed; a new plan gets a new branch', async () => {
@@ -249,7 +251,7 @@ describe('plan 005 PR 1: plans and gate 2', () => {
       gh.closePull('acme', 'api', r.prNumber);
       await pollRepository(db.pool, client, repo);
       assert.deepEqual(
-        (await checkPlanReviews(db.pool, client, repo)).map((o) => o.result),
+        (await checkPlanReviews(db.pool, client, repo, { owner: OWNER })).map((o) => o.result),
         ['closed'],
       );
       assert.equal(await workflowState(db.pool, repo.id, 1), 'ready');
@@ -269,11 +271,97 @@ describe('plan 005 PR 1: plans and gate 2', () => {
       gh.mergePull('acme', 'api', r.prNumber);
       await pollRepository(db.pool, client, repo);
       assert.deepEqual(
-        (await checkPlanReviews(db.pool, client, repo)).map((o) => o.result),
-        ['mismatch'],
+        (await checkPlanReviews(db.pool, client, repo, { owner: OWNER })).map((o) => o.result),
+        ['needs_human'],
       );
       assert.equal(await workflowState(db.pool, repo.id, 1), 'plan_review');
-      assert.equal((await planRow()).needs_human, true);
+      const p = await planRow();
+      assert.equal(p.needs_human, true);
+      assert.equal(p.needs_human_reason, 'pr_mismatch');
+      // The gate stops looking at it.
+      assert.deepEqual(await checkPlanReviews(db.pool, client, repo, { owner: OWNER }), []);
+    });
+
+    test("gate 2 is FACTORY_OWNER's merge: a merge by someone else waits for the operator (plan-approve)", async () => {
+      const repo = await setup();
+      const r = await published(repo);
+      gh.mergePull('acme', 'api', r.prNumber, undefined, 'mallory');
+      await pollRepository(db.pool, client, repo);
+      assert.deepEqual(
+        (await checkPlanReviews(db.pool, client, repo, { owner: OWNER })).map((o) => [o.result, 'reason' in o ? o.reason : null]),
+        [['needs_human', 'merged_by_other']],
+      );
+      assert.equal(await workflowState(db.pool, repo.id, 1), 'plan_review');
+      assert.equal((await audit('workflow.plan.needs_human'))[0]?.mergedBy, 'mallory');
+      assert.deepEqual(await checkPlanReviews(db.pool, client, repo, { owner: OWNER }), [], 'not retried');
+
+      const o = await confirmPlanGate(db.pool, client, repo, 1);
+      assert.equal(o.result, 'approved');
+      assert.equal(await workflowState(db.pool, repo.id, 1), 'plan_approved');
+      assert.equal((await audit('workflow.plan.gate_confirmed')).length, 1);
+      assert.equal((await audit('workflow.plan.approved'))[0]?.confirmedByOperator, true);
+      assert.equal((await planRow()).merged_by, 'mallory');
+      await assert.rejects(confirmPlanGate(db.pool, client, repo, 1), /no plan pull request open/);
+    });
+
+    test('without FACTORY_OWNER no merge approves by itself', async () => {
+      const repo = await setup();
+      const r = await published(repo);
+      gh.mergePull('acme', 'api', r.prNumber);
+      await pollRepository(db.pool, client, repo);
+      const o = await checkPlanReviews(db.pool, client, repo, { owner: undefined });
+      assert.equal(o[0]?.result, 'needs_human');
+    });
+
+    test('a plan PR that changes anything besides the plan file is never approved, not even by the operator', async () => {
+      const repo = await setup();
+      const r = await published(repo);
+      // Someone with write access pushes code to the plan branch.
+      const api = gh.repo('acme', 'api');
+      const branchFiles = api.files?.['factory/plan-1-crash-on-save'];
+      assert.ok(branchFiles);
+      branchFiles['src/backdoor.ts'] = { content: 'evil()', sha: 'd'.repeat(40) };
+      gh.mergePull('acme', 'api', r.prNumber);
+      await pollRepository(db.pool, client, repo);
+      assert.deepEqual(
+        (await checkPlanReviews(db.pool, client, repo, { owner: OWNER })).map((o) => [o.result, 'reason' in o ? o.reason : null]),
+        [['needs_human', 'unexpected_files']],
+      );
+      const files = (await audit('workflow.plan.needs_human'))[0]?.files as { name: string }[];
+      assert.ok(files.some((f) => f.name === 'src/backdoor.ts'));
+      const o = await confirmPlanGate(db.pool, client, repo, 1);
+      assert.deepEqual([o.result, 'reason' in o ? o.reason : null], ['needs_human', 'unexpected_files']);
+      assert.equal(await workflowState(db.pool, repo.id, 1), 'plan_review');
+    });
+
+    test(`after ${MAX_GATE_FAILURES} failures in a row the gate stops retrying and waits for the operator`, async () => {
+      const repo = await setup();
+      const r = await published(repo);
+      gh.closePull('acme', 'api', r.prNumber);
+      await pollRepository(db.pool, client, repo);
+      for (let i = 1; i <= MAX_GATE_FAILURES; i++) {
+        gh.injectFor('GET', `/pulls/${r.prNumber}`, { status: 500 });
+        const [o] = await checkPlanReviews(db.pool, client, repo, { owner: OWNER });
+        assert.equal(o?.result, i < MAX_GATE_FAILURES ? 'error' : 'needs_human', `run ${i}`);
+      }
+      assert.equal((await audit('workflow.plan.gate_failed')).length, MAX_GATE_FAILURES);
+      assert.equal((await planRow()).needs_human_reason, 'gate_failures');
+      assert.deepEqual(await checkPlanReviews(db.pool, client, repo, { owner: OWNER }), [], 'no more retries, no more audit rows');
+      // The operator retries: the PR was closed, so the issue goes back to ready.
+      assert.equal((await confirmPlanGate(db.pool, client, repo, 1)).result, 'closed');
+      assert.equal(await workflowState(db.pool, repo.id, 1), 'ready');
+      assert.equal((await planRow()).gate_failures, 0);
+    });
+
+    test('a start whose transition fails leaves no plan behind; starting again works', async () => {
+      const repo = await setup();
+      gh.injectFor('POST', '/issues/1/labels', { status: 500 });
+      await assert.rejects(startPlan(db.pool, client, repo, 1));
+      assert.equal(await livePlan(db.pool, repo.id, 1), undefined);
+      assert.equal((await planRow()).state, 'closed');
+      assert.equal(await workflowState(db.pool, repo.id, 1), 'ready');
+      const s = await startPlan(db.pool, client, repo, 1);
+      assert.equal(s.plan.version, 2);
     });
 
     test('RQ-6: plan labels set by someone else never count, and never move an issue that has a plan', async () => {
@@ -292,7 +380,7 @@ describe('plan 005 PR 1: plans and gate 2', () => {
       if (one) one.labels = ['factory:triaged'];
       gh.closePull('acme', 'api', r.prNumber);
       await pollRepository(db.pool, client, repo);
-      const o = await checkPlanReviews(db.pool, client, repo);
+      const o = await checkPlanReviews(db.pool, client, repo, { owner: OWNER });
       assert.equal(o[0]?.result, 'pending');
       assert.equal(await workflowState(db.pool, repo.id, 1), 'plan_review');
     });
@@ -315,7 +403,7 @@ describe('plan 005 PR 1: plans and gate 2', () => {
       await assert.rejects(publishPlan(db.pool, client, repo, 1, DOC));
       assert.equal((await planRow()).state, 'open');
       assert.equal(await workflowState(db.pool, repo.id, 1), 'planning');
-      const o = await checkPlanReviews(db.pool, client, repo);
+      const o = await checkPlanReviews(db.pool, client, repo, { owner: OWNER });
       assert.equal(o[0]?.result, 'announced');
       assert.equal(await workflowState(db.pool, repo.id, 1), 'plan_review');
       assert.ok(await livePlan(db.pool, repo.id, 1));

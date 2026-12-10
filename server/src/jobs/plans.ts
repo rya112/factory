@@ -11,7 +11,8 @@ import { checkPlanReviews } from '../workflow/plan-gate.ts';
 export const PLANS_QUEUE = 'workflow.plans';
 export const PLANS_CRON = '*/5 * * * *';
 
-export async function runPlanGate(pool: Pool, client: GitHubClient, log: pino.Logger): Promise<number> {
+/** `owner` = FACTORY_OWNER, the only login whose merge approves a plan by itself. */
+export async function runPlanGate(pool: Pool, client: GitHubClient, owner: string | undefined, log: pino.Logger): Promise<number> {
   const repos = (
     await pool.query<RepositoryRow>(
       `SELECT r.* FROM repositories r
@@ -24,10 +25,10 @@ export async function runPlanGate(pool: Pool, client: GitHubClient, log: pino.Lo
   for (const repo of repos) {
     const where = { repo: `${repo.owner}/${repo.name}` };
     try {
-      for (const o of await checkPlanReviews(pool, client, repo)) {
+      for (const o of await checkPlanReviews(pool, client, repo, { owner })) {
         if (o.result === 'open') continue;
         if (o.result === 'approved' || o.result === 'closed' || o.result === 'announced') changed++;
-        const level = o.result === 'error' || o.result === 'mismatch' ? 'warn' : 'info';
+        const level = o.result === 'error' || o.result === 'needs_human' || o.result === 'pending' ? 'warn' : 'info';
         log[level]({ ...where, ...o }, 'plan gate');
       }
     } catch (err) {

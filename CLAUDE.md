@@ -38,7 +38,7 @@ server/                 API (Fastify) + worker (pg-boss) + migrações. TypeScri
     sensitivity.ts      regras determinísticas de sensibilidade (só humano desmarca)
     gate.ts             portão 1: ready, needs-info, reject, unmark-sensitive
     plan-publish.ts     ÚNICO lugar que escreve o plano no GitHub (branch, arquivo, PR); recusa sem ruleset de PR
-    plan-gate.ts        portão 2: PR do plano com merge -> plan_approved; fechado sem merge -> ready
+    plan-gate.ts        portão 2: merge do FACTORY_OWNER, só com o arquivo do plano -> plan_approved; fechado sem merge -> ready
     priority.ts         priorização diária por código (sem IA): pontuação com motivo por critério, faixas P0–P3, bloqueios, parada
   src/cli/              linha de comando até existir a interface: repos.ts, issues.ts (triagem e portão 1), triage-smoke.ts
   src/db/               pool (com a barreira de testes), migrador, CLI de migração, migrations/NNNN_nome.sql
@@ -94,6 +94,7 @@ spikes/sdk-permissions/ registro histórico do spike de permissões (RESULTS.md)
 | `npm run repos -- list \| discover \| enable owner/name \| disable owner/name \| set owner/name auto-reorder on\|off` | cadastro de repositórios |
 | `npm run issues -- list \| triage \| triage-backlog \| ready \| needs-info \| reject \| unmark-sensitive` | triagem e portão 1 |
 | `npm run issues -- prioritize owner/name [--confirm] \| queue owner/name` | priorização (fila com o motivo de cada critério) |
+| `npm run issues -- plan-approve owner/name#N` | portão 2 pelo operador: aceita merge feito por outra pessoa ou retoma um plano parado |
 | `npm run triage:smoke -- owner/name#N [--runs 2]` | triagem real sem publicar nada (custo e cache); precisa da App e da chave da Anthropic |
 | `npm run lint` / `npm run format` | Biome |
 | `npm run typecheck` | `tsc` em server e web |

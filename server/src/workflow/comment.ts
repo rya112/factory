@@ -153,7 +153,7 @@ export function buildPlanPullRequest(issueNumber: number, issueTitle: string): {
     '',
     '- **Approve** the plan by merging this pull request (gate 2). The Factory never merges.',
     '- **Discard** it by closing this pull request without merging; the issue goes back to ready.',
-    '- Comments and review requests on this pull request are read by the Factory.',
+    '- Only the plan file may change here: a pull request with any other file is never taken as an approved plan.',
     '',
     `<!-- factory:plan issue=${n} -->`,
   ].join('\n');

@@ -12,14 +12,27 @@ if (!app) {
   process.exit(2);
 }
 const client = new GitHubClient({ app });
+const NEEDED_WRITE = { issues: 'comments and labels', contents: 'plan branch and file', pull_requests: 'plan pull request' };
 const step = (name: string, data: unknown) => console.log(`${name}: ${JSON.stringify(data)}`);
 
 try {
   const installations = await client.listInstallations();
   step(
     'installations',
-    installations.map((i) => ({ id: i.id, account: i.account?.login, suspended: i.suspended_at !== null })),
+    installations.map((i) => ({
+      id: i.id,
+      account: i.account?.login,
+      suspended: i.suspended_at !== null,
+      permissions: i.permissions ?? {},
+    })),
   );
+  // Plans (plan 005) need these; issue comments and labels need issues: write.
+  for (const i of installations) {
+    const missing = Object.entries(NEEDED_WRITE)
+      .filter(([k]) => i.permissions?.[k] !== 'write')
+      .map(([k, why]) => `${k}: write (${why})`);
+    if (missing.length) console.log(`WARNING: installation ${i.id} (${i.account?.login}) has not granted ${missing.join(', ')}`);
+  }
   const inst = installations.find((i) => i.suspended_at === null);
   if (!inst) throw new Error('the App is not installed anywhere (or every installation is suspended)');
 

@@ -48,6 +48,8 @@ export interface WorkerOptions {
   github?: GitHubConfig;
   /** Tests only: fake GitHub API. */
   githubBaseUrl?: string;
+  /** FACTORY_OWNER: only this login's merge of a plan PR is gate 2 by itself (without it, every merge waits for the operator). */
+  owner?: string;
 }
 
 export async function startWorker(databaseUrl: string, log: pino.Logger, opts: WorkerOptions = {}): Promise<Worker> {
@@ -114,7 +116,7 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, opts: W
     // Gate 2 (plan 005, PR 1): plan pull requests merged or closed by a human. No AI.
     await boss.createQueue(PLANS_QUEUE, { policy: 'singleton' });
     await boss.schedule(PLANS_QUEUE, PLANS_CRON);
-    await boss.work(PLANS_QUEUE, () => runPlanGate(pool, client, log));
+    await boss.work(PLANS_QUEUE, () => runPlanGate(pool, client, opts.owner, log));
 
     // Triage (plan 004, PR 2): only with AI configured too.
     const checkout = { root: githubConfig.checkout.dir, maxBytes: githubConfig.checkout.maxBytes };
@@ -146,7 +148,7 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, opts: W
 if (import.meta.main) {
   const config = loadConfig();
   const log = pino({ level: config.logLevel, redact: { paths: REDACT_PATHS, censor: '[redacted]' } });
-  startWorker(config.databaseUrl, log)
+  startWorker(config.databaseUrl, log, { owner: config.owner })
     .then(({ boss }) => {
       const stop = async () => {
         await boss.stop({ graceful: true });

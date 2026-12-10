@@ -33,6 +33,8 @@ export interface PlanRow {
   blob_sha: string | null;
   rounds: number;
   needs_human: boolean;
+  needs_human_reason: string | null;
+  gate_failures: number;
   merge_commit_sha: string | null;
   approved_blob_sha: string | null;
 }
@@ -41,7 +43,7 @@ export interface PlanRow {
 export function planSlug(title: string): string {
   const s = title
     .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
@@ -128,9 +130,18 @@ export async function startPlan(
       [repo.id, number, version, branch, path, repo.default_branch],
     )
   ).rows[0] as PlanRow;
-  const t = await transition(pool, client, { repo, number, from, to: 'planning', actor: 'system', reason: 'plan started' });
+  // The plan row exists only while the issue is in planning: if the transition is cancelled or
+  // fails, the row is closed, so a new start is never blocked by a plan that never began.
+  const closeRow = () => pool.query(`UPDATE plans SET state = 'closed', closed_at = now(), updated_at = now() WHERE id = $1`, [plan.id]);
+  let t: TransitionResult;
+  try {
+    t = await transition(pool, client, { repo, number, from, to: 'planning', actor: 'system', reason: 'plan started' });
+  } catch (e) {
+    await closeRow();
+    throw e;
+  }
   if (t.status !== 'done') {
-    await pool.query(`UPDATE plans SET state = 'closed', closed_at = now(), updated_at = now() WHERE id = $1`, [plan.id]);
+    await closeRow();
     throw new WorkflowError(`#${number}: the plan was not started (${t.reason})`);
   }
   await recordAudit(pool, {
@@ -151,20 +162,28 @@ export async function abandonPlan(
   number: number,
   reason: string,
 ): Promise<TransitionResult> {
-  const plan = await livePlan(pool, repo.id, number);
-  if (!plan || plan.state === 'open') throw new WorkflowError(`#${number} has no plan in progress without a pull request`);
-  const t = await transition(pool, client, {
-    repo,
-    number,
-    from: 'planning',
-    to: 'ready',
-    actor: 'system',
-    reason: `plan abandoned: ${reason}`,
+  const first = await livePlan(pool, repo.id, number);
+  if (!first || first.state === 'open') throw new WorkflowError(`#${number} has no plan in progress without a pull request`);
+  // Under the plan lock: a publish running at the same time either finished (PR open, refused
+  // here) or has not started.
+  return withPlanLock(pool, first.id, async () => {
+    const plan = await livePlan(pool, repo.id, number);
+    if (!plan || plan.id !== first.id || plan.state === 'open') {
+      throw new WorkflowError(`#${number} has no plan in progress without a pull request`);
+    }
+    const t = await transition(pool, client, {
+      repo,
+      number,
+      from: 'planning',
+      to: 'ready',
+      actor: 'system',
+      reason: `plan abandoned: ${reason}`,
+    });
+    if (t.status === 'done') {
+      await pool.query(`UPDATE plans SET state = 'closed', closed_at = now(), updated_at = now() WHERE id = $1`, [plan.id]);
+    }
+    return t;
   });
-  if (t.status === 'done') {
-    await pool.query(`UPDATE plans SET state = 'closed', closed_at = now(), updated_at = now() WHERE id = $1`, [plan.id]);
-  }
-  return t;
 }
 
 /** Same lock for every write of one plan; a single-bigint key, apart from the issue locks (two ints). */
