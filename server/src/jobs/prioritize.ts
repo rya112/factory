@@ -10,6 +10,8 @@ import { dueForPrioritization, markPrioritized, prioritizeRepository } from '../
 
 export const PRIORITIZE_QUEUE = 'workflow.prioritize';
 export const PRIORITIZE_CRON = '12 * * * *';
+/** Longest a run may stay active (many band changes in a large repository); above pg-boss's 15-minute default. */
+export const PRIORITIZE_EXPIRE_SECONDS = 60 * 60;
 
 export interface PrioritizeJobDeps {
   pool: Pool;
@@ -32,7 +34,8 @@ export async function runPrioritize(deps: PrioritizeJobDeps): Promise<number> {
         log.warn({ ...where, reason: r.reason }, 'prioritization deferred');
         continue;
       }
-      await markPrioritized(pool, repo.id, day);
+      // Bands left out by the quota: the day is not done, the next hour tries again.
+      if (r.labelsDeferredByQuota === 0) await markPrioritized(pool, repo.id, day);
       done++;
       const stalled = r.issues.filter((i) => i.stalled).map((i) => ({ issue: i.number, band: i.band }));
       log.info(
@@ -40,6 +43,7 @@ export async function runPrioritize(deps: PrioritizeJobDeps): Promise<number> {
           ...where,
           runId: r.runId,
           mode: r.mode,
+          ...(r.suggestedBecause ? { suggestedBecause: r.suggestedBecause } : {}),
           issues: r.issues.length,
           blocking: r.blockingSource,
           labelsChanged: r.labelsChanged,

@@ -13,6 +13,7 @@ import { GitHubClient } from '../github/client.ts';
 import { loadGitHubConfig } from '../github/config.ts';
 import { findRepository, RepositoryError } from '../github/repos.ts';
 import { triageIssue } from '../workflow/triage.ts';
+import { printable } from './printable.ts';
 
 if (import.meta.main) {
   const config = loadConfig();
@@ -54,7 +55,7 @@ if (import.meta.main) {
       ).rows[0];
       console.log(JSON.stringify({ runId: r.runId, ...usage }));
       if (r.status === 'failed') {
-        console.log(`failed: ${r.error}`);
+        console.log(`failed: ${printable(r.error, 300)}`);
         break;
       }
       console.log(JSON.stringify({ to: r.to, sensitive: r.sensitive, sensitiveReasons: r.sensitiveReasons, output: r.output }, null, 2));

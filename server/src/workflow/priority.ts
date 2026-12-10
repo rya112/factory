@@ -11,11 +11,14 @@ import type { Pool } from '../db/pool.ts';
 import type { BlockingSource, GitHubClient } from '../github/client.ts';
 import { quotaBelowReserve } from '../github/rate-limit.ts';
 import type { RepositoryRow } from '../github/repos.ts';
-import { BAND_LABEL, type Band, bandLabelsOf, setPriorityBand, WorkflowError } from './transition.ts';
+import { BAND_LABEL, type Band, bandLabelsOf } from './states.ts';
+import { setPriorityBand, WorkflowError } from './transition.ts';
 
 /** Weights of the spec (RNF8): they add up to 100. */
 export const WEIGHTS = { severity: 30, impact: 25, age: 15, risk: 15, effort: 15 } as const;
 export type Criterion = keyof typeof WEIGHTS;
+/** Criteria in the order of the spec (jsonb does not keep key order). */
+export const CRITERIA = Object.keys(WEIGHTS) as Criterion[];
 
 /** Lowest score of each band (RNF8). */
 const BAND_FLOORS: readonly [Band, number][] = [
@@ -176,10 +179,14 @@ export type PrioritizeResult =
       status: 'done';
       runId: number;
       mode: 'applied' | 'suggested';
+      /** Why the run only suggested: auto-reorder off, or the first run of the repository (never applied before). */
+      suggestedBecause: 'auto_reorder_off' | 'first_run' | null;
       blockingSource: BlockingSource;
       issues: RankedIssue[];
       labelsChanged: number;
       labelsPending: number;
+      /** Band changes not written because the quota fell below the reserve: the day is not done yet. */
+      labelsDeferredByQuota: number;
       errors: string[];
     };
 
@@ -222,7 +229,13 @@ export async function prioritizeRepository(
   if (quotaBelowReserve(client.rateLimits, repo.installation_id))
     return { status: 'deferred', reason: 'installation quota below the reserve' };
 
-  const mode = opts.confirm || (await autoReorder(pool, repo.id)) ? 'applied' : 'suggested';
+  // The first run of a repository writes a band on most open issues at once: it is only a
+  // suggestion until the operator confirms it, like a run with auto-reorder off.
+  const auto = await autoReorder(pool, repo.id);
+  const appliedBefore = (await pool.query("SELECT 1 FROM priority_runs WHERE repository_id = $1 AND mode = 'applied' LIMIT 1", [repo.id]))
+    .rowCount;
+  const suggestedBecause = opts.confirm ? null : !auto ? 'auto_reorder_off' : !appliedBefore ? 'first_run' : null;
+  const mode = suggestedBecause ? 'suggested' : 'applied';
   const blocks = await client.openIssueBlocks(repo.installation_id, repo.owner, repo.name);
   const blockedBy = new Map<number, string[]>();
   for (const b of blocks.items) {
@@ -314,31 +327,56 @@ export async function prioritizeRepository(
 
   let labelsChanged = 0;
   let labelsPending = 0;
+  let labelsDeferredByQuota = 0;
   const errors: string[] = [];
   if (mode === 'applied') {
-    await pool.query(
-      `INSERT INTO issue_workflow (repository_id, number, priority_score, priority_rank, priority_blocked, priority_stalled, prioritized_at)
-       SELECT $1, x.number, x.score, x.rank, x.blocked, x.stalled, now()
-       FROM jsonb_to_recordset($2::jsonb) AS x(number int, score smallint, rank int, blocked boolean, stalled boolean)
-       ON CONFLICT (repository_id, number) DO UPDATE SET priority_score = EXCLUDED.priority_score,
-         priority_rank = EXCLUDED.priority_rank, priority_blocked = EXCLUDED.priority_blocked,
-         priority_stalled = EXCLUDED.priority_stalled, prioritized_at = EXCLUDED.prioritized_at, updated_at = now()`,
-      [
-        repo.id,
-        JSON.stringify(
-          issues.map((i) => ({ number: i.number, score: i.score, rank: i.rank, blocked: i.blockedReasons.length > 0, stalled: i.stalled })),
-        ),
-      ],
-    );
     // Bands: only for issues in the order, and only where the label on GitHub differs (RQ-19).
     // Blocked issues keep the band they have.
     const labelsOf = new Map(rows.map((r) => [r.number, r.labels]));
-    for (const i of issues) {
-      if (i.rank === null) continue;
+    const bandOk = (i: RankedIssue) => {
       const present = bandLabelsOf(labelsOf.get(i.number) ?? []).map((l) => l.toLowerCase());
-      if (present.length === 1 && present[0] === BAND_LABEL[i.band]) continue;
+      return present.length === 1 && present[0] === BAND_LABEL[i.band];
+    };
+    // priority_band mirrors the label: recorded here when GitHub already shows the right band,
+    // and by setPriorityBand when it writes one.
+    await pool.query(
+      `INSERT INTO issue_workflow (repository_id, number, priority_score, priority_rank, priority_blocked, priority_stalled,
+         priority_band, prioritized_at)
+       SELECT $1, x.number, x.score, x.rank, x.blocked, x.stalled, CASE WHEN x.band_ok THEN x.band END, now()
+       FROM jsonb_to_recordset($2::jsonb) AS x(number int, score smallint, rank int, blocked boolean, stalled boolean,
+         band text, band_ok boolean)
+       ON CONFLICT (repository_id, number) DO UPDATE SET priority_score = EXCLUDED.priority_score,
+         priority_rank = EXCLUDED.priority_rank, priority_blocked = EXCLUDED.priority_blocked,
+         priority_stalled = EXCLUDED.priority_stalled,
+         priority_band = coalesce(EXCLUDED.priority_band, issue_workflow.priority_band),
+         prioritized_at = EXCLUDED.prioritized_at, updated_at = now()`,
+      [
+        repo.id,
+        JSON.stringify(
+          issues.map((i) => ({
+            number: i.number,
+            score: i.score,
+            rank: i.rank,
+            blocked: i.blockedReasons.length > 0,
+            stalled: i.stalled,
+            band: i.band,
+            band_ok: i.rank !== null && bandOk(i),
+          })),
+        ),
+      ],
+    );
+    // Issues that left the queue (rejected, closed) keep no rank or score of an old run.
+    await pool.query(
+      `UPDATE issue_workflow SET priority_score = NULL, priority_rank = NULL, priority_blocked = false, priority_stalled = false,
+         updated_at = now()
+       WHERE repository_id = $1 AND NOT (number = ANY($2::int[])) AND (priority_score IS NOT NULL OR priority_rank IS NOT NULL)`,
+      [repo.id, issues.map((i) => i.number)],
+    );
+    for (const i of issues) {
+      if (i.rank === null || bandOk(i)) continue;
       if (quotaBelowReserve(client.rateLimits, repo.installation_id)) {
         labelsPending++;
+        labelsDeferredByQuota++;
         continue;
       }
       try {
@@ -367,6 +405,7 @@ export async function prioritizeRepository(
       priorityRun: run,
       trigger: opts.trigger,
       mode,
+      ...(suggestedBecause ? { suggestedBecause } : {}),
       blockingSource: blocks.source,
       issues: issues.length,
       blocked,
@@ -375,7 +414,18 @@ export async function prioritizeRepository(
       labelsPending,
     },
   });
-  return { status: 'done', runId: run, mode, blockingSource: blocks.source, issues, labelsChanged, labelsPending, errors };
+  return {
+    status: 'done',
+    runId: run,
+    mode,
+    suggestedBecause,
+    blockingSource: blocks.source,
+    issues,
+    labelsChanged,
+    labelsPending,
+    labelsDeferredByQuota,
+    errors,
+  };
 }
 
 // --- daily schedule (RQ-20) ------------------------------------------------------------------------

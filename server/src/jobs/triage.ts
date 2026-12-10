@@ -1,7 +1,9 @@
 // workflow.triage (plan 004, RQ-9, D-3, D-9): every minute, triages the issues whose automatic
 // trigger fired (new issue after the repository was enabled; the author answered in Needs Info).
-// A few per run, one at a time; the queue is a singleton, so runs never overlap. It is not urgent:
-// a repository whose installation quota is below the reserve waits.
+// A few per run, one at a time. The queue is a singleton and its jobs expire only after
+// TRIAGE_EXPIRE_SECONDS (pg-boss would otherwise expire an active job after 15 minutes and start the
+// next one while it still runs). It is not urgent: a repository whose installation quota is below
+// the reserve waits.
 
 import type pino from 'pino';
 import type { Pool } from '../db/pool.ts';
@@ -15,6 +17,11 @@ export const TRIAGE_QUEUE = 'workflow.triage';
 export const TRIAGE_CRON = '* * * * *';
 /** Issues triaged per run at most (each run can take minutes). */
 export const TRIAGE_BATCH = 5;
+/**
+ * Longest a run may stay active: TRIAGE_BATCH runs of up to 20 minutes (the gateway's limit), plus
+ * checkout and GitHub. Must stay above the worst case, or two runs overlap.
+ */
+export const TRIAGE_EXPIRE_SECONDS = 2 * 60 * 60;
 
 export interface TriageJobDeps {
   pool: Pool;

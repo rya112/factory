@@ -137,6 +137,8 @@ Todo dia, a partir das **06:00** no fuso do `.env` (`TZ`), o worker ordena as is
 | Risco | até 15 | sensibilidade e áreas do código |
 | Esforço (inverso) | até 15 | estimativa da triagem (P 15, M 9, G 3; sem triagem, 8) |
 
+A **primeira** priorização de cada repositório é só uma sugestão: ela rotularia quase todas as issues abertas de uma vez. Confira a fila com `queue` e aplique com `prioritize ... --confirm`; daí em diante, a execução diária aplica sozinha.
+
 A faixa vira rótulo no GitHub, **só quando muda**: `factory:p0` (80 ou mais), `factory:p1` (60+), `factory:p2` (35+) e `factory:p3`. Issues **bloqueadas** (por dependência nativa aberta, ou com sub-issues abertas) ficam fora da ordem e mantêm o rótulo que tinham. A priorização nunca muda o estado de uma issue.
 
 Uma issue parada há mais tempo que o limite da faixa (P0 2 dias, P1 7, P2 30, P3 90) gera um alerta no log do worker.
