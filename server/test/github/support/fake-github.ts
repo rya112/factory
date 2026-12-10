@@ -94,6 +94,8 @@ export interface FakeRepo {
   rules?: string[];
   /** Rulesets unavailable (private repository on the Free plan): the rules endpoint answers 403. */
   rulesUnavailable?: boolean;
+  /** Role of each collaborator (login -> admin/maintain/write/triage/read); others answer 404. */
+  collaborators?: Record<string, string>;
   /** Classic protection flag of the default branch. */
   protectedBranch?: boolean;
   /** Size in KB, as reported by GET /repos. */
@@ -650,6 +652,13 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
               }));
         const { slice, headers } = paginate<unknown>(list);
         return send(200, slice, headers);
+      }
+      const cp = /^\/collaborators\/([^/]+)\/permission$/.exec(rest);
+      if (cp) {
+        const role = r.collaborators?.[decodeURIComponent(cp[1] as string).toLowerCase()];
+        if (!role) return send(404, { message: 'Not Found' });
+        const permission = role === 'maintain' ? 'write' : role === 'triage' ? 'read' : role;
+        return send(200, { permission, role_name: role, user: { login: cp[1] } });
       }
       if (rest === `/rules/branches/${branch}` && r.rulesUnavailable)
         return send(403, { message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.' });

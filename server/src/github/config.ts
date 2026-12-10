@@ -110,3 +110,49 @@ export function loadGitHubWebhookConfig(env: Env = process.env): GitHubWebhookCo
   }
   return { secret };
 }
+
+export interface GitHubLoginConfig {
+  /** Client ID of the GitHub App (Iv...), for the user authorization flow (plan 006, D-1). */
+  clientId: string;
+  /** Client secret of the App, read from a file (Docker secret), never from the environment. */
+  clientSecret: string;
+  /** Public address of the interface, one of ALLOWED_ORIGINS (e.g. http://localhost:3000). */
+  publicUrl: string;
+  /** <publicUrl>/auth/callback: the callback URL registered in the App settings. */
+  callbackUrl: string;
+  /** HTTPS: cookies get Secure and the __Host- prefix. */
+  secure: boolean;
+}
+
+/**
+ * Login through the GitHub App (plan 006, RQ-1, RQ-6). Read by the API. Unset = nobody can log in
+ * and every private route stays 401 (closed); present but invalid = the process does not start.
+ */
+export function loadGitHubLoginConfig(
+  allowedOrigins: readonly string[],
+  env: Env = process.env,
+  readFile: (path: string) => string = (p) => readFileSync(p, 'utf8'),
+): GitHubLoginConfig | undefined {
+  const clientId = (env.GITHUB_APP_CLIENT_ID ?? '').trim();
+  const secretFile = (env.GITHUB_APP_CLIENT_SECRET_FILE ?? '').trim();
+  const publicUrl = (env.PUBLIC_URL ?? '').trim().replace(/\/$/, '');
+  if (!clientId && !secretFile) return undefined;
+  const problems: string[] = [];
+  if (!/^Iv[0-9A-Za-z.]{8,40}$/.test(clientId))
+    problems.push('GITHUB_APP_CLIENT_ID must be the Client ID of the GitHub App (set it together with GITHUB_APP_CLIENT_SECRET_FILE)');
+  let clientSecret = '';
+  if (!secretFile) {
+    problems.push('GITHUB_APP_CLIENT_SECRET_FILE is required when GITHUB_APP_CLIENT_ID is set');
+  } else {
+    try {
+      clientSecret = readFile(secretFile).trim();
+      if (!/^[0-9a-f]{40}$/.test(clientSecret)) problems.push('GITHUB_APP_CLIENT_SECRET_FILE must contain the client secret of the App');
+    } catch {
+      problems.push('GITHUB_APP_CLIENT_SECRET_FILE cannot be read');
+    }
+  }
+  if (!publicUrl) problems.push('PUBLIC_URL is required for the login (the address of the interface)');
+  else if (!allowedOrigins.includes(publicUrl)) problems.push('PUBLIC_URL must be one of ALLOWED_ORIGINS');
+  if (problems.length) throw new ConfigError(problems);
+  return { clientId, clientSecret, publicUrl, callbackUrl: `${publicUrl}/auth/callback`, secure: publicUrl.startsWith('https://') };
+}

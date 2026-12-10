@@ -4,7 +4,8 @@
 //   2. credential-like query parameter       -> 400 (credentials never travel in URLs)
 //   3. Origin present and not allowed        -> 403 (includes "null")
 //      Origin absent on a state-changing method -> 403 (CSRF), except the signed GitHub webhook
-//   4. route not explicitly public           -> 401 (closed by default)
+//   4. route not explicitly public           -> 401 (closed by default), unless the request carries
+//      a valid session of the operator (plan 006, RQ-3)
 //
 // The server only serves its own origin: it never emits Access-Control-Allow-Origin, so an
 // unknown origin is never reflected.
@@ -15,6 +16,8 @@ import { pathOnly } from '../../log/redaction.ts';
 export interface GuardOptions {
   allowedHosts: string[];
   allowedOrigins: string[];
+  /** Step 4 only: true when the request has a valid session (sets req.operator). Absent = nobody is authenticated. */
+  authenticate?: (req: FastifyRequest) => Promise<boolean>;
 }
 
 declare module 'fastify' {
@@ -99,6 +102,8 @@ async function refuse(req: FastifyRequest, reply: FastifyReply, reason: RefusalR
 export function registerRequestGuard(app: FastifyInstance, opts: GuardOptions): void {
   app.addHook('onRequest', async (req, reply) => {
     const reason = check(req, opts);
+    // Steps 1 to 3 already passed when the only refusal left is "unauthenticated".
+    if (reason === 'unauthenticated' && opts.authenticate && (await opts.authenticate(req))) return;
     if (reason) await refuse(req, reply, reason);
   });
 }

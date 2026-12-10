@@ -97,6 +97,37 @@ Só vale a pena se o GitHub conseguir chegar ao Factory por um endereço **HTTPS
 
 O Factory confere a assinatura (`X-Hub-Signature-256`) antes de gravar qualquer coisa, ignora entregas repetidas e guarda só o tipo do evento e os ids, nunca o conteúdo.
 
+### Entrar na interface
+
+A interface fica atrás de login com a sua conta do GitHub, pela mesma GitHub App. Só entra a conta do `FACTORY_OWNER`; qualquer outra recebe 403, mesmo com acesso aos repositórios.
+
+1. Na página da App (**https://github.com/settings/apps** → a App → **General**):
+   - em **Callback URL**, coloque `http://localhost:8080/auth/callback` (o endereço da interface + `/auth/callback`);
+   - deixe **Expire user authorization tokens** marcado e **Request user authorization (OAuth) during installation** desmarcado;
+   - anote o **Client ID** (começa com `Iv`);
+   - em **Client secrets**, clique em **Generate a new client secret** e copie o valor (ele só aparece uma vez).
+2. Guarde o segredo em `secrets-login/client-secret` (pasta fora do Git, que só o container `app` lê; a chave privada da App continua só no `worker`):
+   ```bash
+   mkdir -p secrets-login
+   printf '%s' 'o-segredo-copiado' > secrets-login/client-secret
+   ```
+   No Linux: `sudo chown 1000 secrets-login/client-secret && chmod 400 secrets-login/client-secret`.
+3. No `.env`:
+   ```
+   GITHUB_APP_CLIENT_ID=Iv23li...
+   GITHUB_APP_CLIENT_SECRET_FILE=/run/factory-login/client-secret
+   PUBLIC_URL=http://localhost:8080
+   ```
+   `PUBLIC_URL` tem de ser um dos `ALLOWED_ORIGINS`.
+4. `docker compose up -d`, abra `http://localhost:8080` e clique em **Sign in with GitHub**. Na primeira vez, o GitHub pede para autorizar a App.
+
+Sem essas variáveis, ninguém entra e a interface só mostra a tela de login (a linha de comando continua funcionando).
+
+- A sessão dura até 12 horas sem uso, no máximo 7 dias. **Sign out** encerra na hora.
+- No primeiro login, o Factory guarda o **id** numérico da sua conta. Se outra pessoa um dia usar o mesmo nome de usuário (conta renomeada ou apagada), não entra.
+- 5 logins errados em 15 minutos do mesmo endereço bloqueiam novas tentativas por 15 minutos (429).
+- O que você pode fazer em cada repositório segue a sua permissão **real** nele, lida a cada 5 minutos: com `read` você só vê; com `triage` ou `write`, decide o portão 1 e responde perguntas; com `maintain` ou `admin`, muda as configurações.
+
 ### Triagem e portão 1
 
 Com a GitHub App **e** a chave da Anthropic configuradas, o worker faz a triagem das issues novas, a cada minuto. Para cada uma:

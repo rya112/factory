@@ -12,6 +12,7 @@ coverage/
 *.pem
 *.key
 secrets/
+secrets-login/
 
 # Local data, backups, agent transcripts
 data/

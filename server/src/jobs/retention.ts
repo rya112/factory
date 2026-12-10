@@ -6,6 +6,7 @@ import { recordAudit } from '../agent/audit.ts';
 import type { RetentionDays } from '../agent/config.ts';
 import type { Pool } from '../db/pool.ts';
 import { purgeDeliveries } from '../github/webhook.ts';
+import { purgeAuth } from '../http/auth/session.ts';
 
 export const RETENTION_QUEUE = 'system.retention';
 export const RETENTION_CRON = '30 3 * * *';
@@ -14,6 +15,7 @@ export interface PurgeResult {
   auditEvents: number;
   transcripts: number;
   webhookDeliveries: number;
+  auth: number;
 }
 
 export async function runRetention(pool: Pool, days: RetentionDays): Promise<PurgeResult> {
@@ -28,6 +30,8 @@ export async function runRetention(pool: Pool, days: RetentionDays): Promise<Pur
       auditEvents: audit.rowCount ?? 0,
       transcripts: transcripts.rowCount ?? 0,
       webhookDeliveries: await purgeDeliveries(c),
+      // Expired sessions, stale OAuth states and old login failures (plan 006).
+      auth: await purgeAuth(c),
     };
     await recordAudit(c, { actor: 'system', action: 'retention.purged', details: { ...result, retentionDays: days } });
     await c.query('COMMIT');

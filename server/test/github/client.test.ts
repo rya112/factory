@@ -161,6 +161,7 @@ describe('GitHub client', () => {
         'createPullRequest',
         'getBranch',
         'getBranchRules',
+        'getCollaboratorPermission',
         'getFileContents',
         'getIssue',
         'getPullRequest',
