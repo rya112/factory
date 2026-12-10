@@ -2,7 +2,7 @@
 //   npm run issues -- list owner/name
 //   npm run issues -- triage owner/name#N [--dry-run]
 //   npm run issues -- triage-backlog owner/name --limit N [--dry-run]
-//   npm run issues -- ready owner/name#N
+//   npm run issues -- ready owner/name#N [--no-plan]
 //   npm run issues -- needs-info owner/name#N "<text>"
 //   npm run issues -- reject owner/name#N
 //   npm run issues -- unmark-sensitive owner/name#N
@@ -29,7 +29,8 @@ import { printable } from './printable.ts';
 const USAGE = `usage: issues list <owner/name>
        issues triage <owner/name#N> [--dry-run]
        issues triage-backlog <owner/name> --limit <N> [--dry-run]
-       issues ready | reject | unmark-sensitive <owner/name#N>
+       issues ready <owner/name#N> [--no-plan]
+       issues reject | unmark-sensitive <owner/name#N>
        issues needs-info <owner/name#N> "<text>"
        issues prioritize <owner/name> [--confirm]
        issues queue <owner/name>
@@ -170,7 +171,15 @@ export async function runIssuesCli(deps: CliDeps, args: string[]): Promise<void>
     case 'unmark-sensitive': {
       const { repo, number } = parseIssueRef(target);
       const row = await repoOf(repo);
-      const fn = cmd === 'ready' ? markReady : cmd === 'reject' ? reject : unmarkSensitive;
+      if (cmd === 'ready') {
+        const plan = !rest.includes('--no-plan');
+        const t = await markReady(pool, client, row, number, { plan });
+        print(
+          `#${number}: ${describeTransition(t)}${t.status === 'done' ? (plan ? '; queued for its plan' : '; no plan requested (plans start owner/name#N)') : ''}`,
+        );
+        return;
+      }
+      const fn = cmd === 'reject' ? reject : unmarkSensitive;
       print(`#${number}: ${describeTransition(await fn(pool, client, row, number))}`);
       return;
     }

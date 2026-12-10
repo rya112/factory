@@ -291,7 +291,7 @@ export async function triageIssue(deps: TriageDeps, req: TriageRequest): Promise
 
     let outcome: RunOutcome;
     try {
-      outcome = await withCheckout(client, repo, deps.checkout, (co) =>
+      outcome = await withCheckout(client, repo, { ...deps.checkout, pool }, (co) =>
         co.status === 'ok'
           ? run(co.dir, `available: the default branch "${co.branch}" (commit ${co.commit}) is checked out in your working directory.`)
           : runWithoutCode('the repository is larger than the checkout limit'),

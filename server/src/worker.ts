@@ -28,6 +28,7 @@ import {
   runWebhookDeliveries,
 } from './jobs/github.ts';
 import { HEARTBEAT_CRON, HEARTBEAT_QUEUE, runHeartbeat } from './jobs/heartbeat.ts';
+import { PLAN_CRON, PLAN_EXPIRE_SECONDS, PLAN_QUEUE, runPlanJob } from './jobs/plan.ts';
 import { PLANS_CRON, PLANS_QUEUE, runPlanGate } from './jobs/plans.ts';
 import { PRIORITIZE_CRON, PRIORITIZE_EXPIRE_SECONDS, PRIORITIZE_QUEUE, runPrioritize } from './jobs/prioritize.ts';
 import { RETENTION_CRON, RETENTION_QUEUE, runRetention } from './jobs/retention.ts';
@@ -130,6 +131,15 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, opts: W
         await runTriage({ pool, client, gateway, checkout, log });
       });
     }
+
+    // Plans (plan 005, PR 2): questions always; the plan task only with AI configured too.
+    await boss.createQueue(PLAN_QUEUE, { policy: 'singleton', expireInSeconds: PLAN_EXPIRE_SECONDS });
+    await boss.updateQueue(PLAN_QUEUE, { expireInSeconds: PLAN_EXPIRE_SECONDS });
+    await boss.schedule(PLAN_QUEUE, PLAN_CRON);
+    const planDeps = agent.apiKey ? { pool, client, gateway, checkout } : undefined;
+    await boss.work(PLAN_QUEUE, async () => {
+      await runPlanJob({ pool, client, plan: planDeps, log });
+    });
   }
 
   boss.once('stopped', () => void pool.end());

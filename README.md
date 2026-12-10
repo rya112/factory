@@ -2,7 +2,7 @@
 
 Sistema baseado no Claude que gerencia o ciclo de desenvolvimento de software de um ou mais repositórios do GitHub — **triagem → planejamento → desenvolvimento → testes → revisão** — com aprovação humana nos pontos de risco, rodando em Docker e com interface web própria.
 
-> **Status:** em construção. Já funcionam: a base (servidor, banco, fila, CI), o ponto único de uso do Claude (com limite de gasto e auditoria) e a leitura dos repositórios do GitHub. A triagem, o planejamento e a interface chegam nas próximas etapas.
+> **Status:** em construção. Já funcionam: a base (servidor, banco, fila, CI), o ponto único de uso do Claude (com limite de gasto e auditoria) e a leitura dos repositórios do GitHub. Também a triagem (portão 1), a priorização diária e o plano escrito pela IA (portão 2). A interface chega nas próximas etapas.
 
 ## Como rodar
 
@@ -127,7 +127,30 @@ Se alguém mudar os rótulos `factory:*` direto no GitHub, o Factory segue o Git
 
 ### Plano e portão 2
 
-Uma issue em `ready` recebe um **plano**: o Factory cria a branch `factory/plan-<N>-<slug>` a partir da branch padrão, grava nela o arquivo `docs/plans/<N>-<slug>.md` e abre um PR para a branch padrão. A issue passa por `factory:planning` e, com o PR aberto, por `factory:plan-review`; um comentário na issue aponta o PR.
+Quando você marca uma issue como `ready` (portão 1), o worker escreve o **plano** dela com a IA, em até um minuto (uma issue por repositório por vez, na ordem da priorização). Para marcar sem pedir o plano, use `ready ... --no-plan`; para pedir depois, `plans start`.
+
+A IA lê a issue, os comentários, a triagem e o código da branch padrão (só leitura) e devolve campos curtos: requisitos, alternativas, riscos, segurança, testes, critérios de aceite, rollback e, se ajudar, um diagrama. O **documento é montado pelo Factory** a partir desses campos, sem links, menções nem HTML, e avisa que foi gerado por IA. Se algum campo obrigatório faltar ou não passar na limpeza, nada é publicado. Cada plano custa no máximo US$ 2 (US$ 5 com o modelo maior, usado para esforço G ou issue sensível).
+
+**Perguntas.** Se faltar uma decisão que só você pode tomar, a IA pergunta (até 3 perguntas por rodada, 3 rodadas por plano). A issue fica em `factory:planning`, um comentário na issue mostra as perguntas (limpas, sem links nem menções), e você responde pelo Factory:
+```bash
+docker compose run --rm worker node server/src/cli/plans.ts questions
+docker compose run --rm worker node server/src/cli/plans.ts answer 7 "Só as colunas visíveis."
+```
+Respondidas todas as perguntas da rodada, o plano continua sozinho no minuto seguinte, já com as respostas. Depois de 24 horas sem resposta, o worker registra um lembrete; depois de 48 horas, as perguntas expiram, a issue vai para `factory:needs-info` com um comentário e o plano é encerrado. Para desistir antes: `plans abandon seu-usuario/seu-repositorio#N` (a issue volta para `ready`).
+
+**Falhas.** Se a execução falhar (erro do modelo, saída inválida, documento recusado), nada é publicado, a issue continua em `ready` e o worker tenta de novo depois de uma hora, no máximo 3 vezes; depois disso, só com `plans start`. Se a IA disser que não dá para planejar, ela não tenta de novo sozinha.
+
+**Idioma.** O plano sai em inglês; para português:
+```bash
+docker compose run --rm worker node server/src/cli/repos.ts set seu-usuario/seu-repositorio plan-language pt-BR
+```
+
+Para ver o plano que a IA escreveria para uma issue, **sem publicar nada** (só a execução e o custo ficam registrados):
+```bash
+docker compose run --rm worker node server/src/cli/plan-smoke.ts seu-usuario/seu-repositorio#N
+```
+
+Com o plano pronto, o Factory cria a branch `factory/plan-<N>-<slug>` a partir da branch padrão, grava nela o arquivo `docs/plans/<N>-<slug>.md` e abre um PR para a branch padrão. A issue passa por `factory:planning` e, com o PR aberto, por `factory:plan-review`; um comentário na issue aponta o PR.
 
 - **Aprovar** o plano é fazer o **merge** do PR (portão 2). O Factory nunca faz merge; ele percebe o merge em até 5 minutos, marca `factory:plan-approved` e guarda o commit do merge e o plano como foi aprovado (edições no arquivo do plano feitas no PR valem).
 - Só vale como aprovação o merge feito pelo `FACTORY_OWNER`. Se outra pessoa fizer o merge, o plano fica esperando você: confira e confirme com `issues plan-approve seu-usuario/seu-repositorio#N`.
@@ -136,7 +159,6 @@ Uma issue em `ready` recebe um **plano**: o Factory cria a branch `factory/plan-
 - **Descartar** é fechar o PR sem merge: a issue volta para `factory:ready`, e um novo plano usa outra branch (`...-v2`).
 - O Factory só escreve planos em repositório cuja branch padrão exige PR (passo 7 de "Conectar o GitHub"); sem isso, recusa e registra a recusa.
 
-O plano escrito pela IA chega na próxima versão; esta já traz os estados, os rótulos, a escrita segura e o portão 2.
 
 ### Priorização diária
 

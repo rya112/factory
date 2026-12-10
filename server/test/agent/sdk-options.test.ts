@@ -9,15 +9,26 @@ import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { TASKS } from '../../src/agent/catalog/index.ts';
-import { buildEnv, buildSdkOptions, DENY_MESSAGE, denyAll, PASS_THROUGH_ENV } from '../../src/agent/engine/sdk-engine.ts';
+import type { OperatorQuestion } from '../../src/agent/engine/engine.ts';
+import {
+  askOperatorServer,
+  buildEnv,
+  buildSdkOptions,
+  DENY_MESSAGE,
+  denyAll,
+  PASS_THROUGH_ENV,
+  recordOperatorQuestion,
+} from '../../src/agent/engine/sdk-engine.ts';
 import { SAFETY_CEILING_FACTOR } from '../../src/agent/gateway.ts';
 import type { Level } from '../../src/agent/permissions.ts';
+import { ASK_OPERATOR_TOOL } from '../../src/agent/permissions.ts';
 
 const SNAPSHOT = fileURLToPath(new URL('./sdk-options.snapshot.json', import.meta.url));
 const LEVELS: Level[] = ['none', 'read', 'write'];
 
-function options(level: Level) {
+function options(level: Level, extra: { askOperator?: boolean } = {}) {
   return buildSdkOptions({
+    ...(extra.askOperator ? { askOperator: askOperatorServer([], 3) } : {}),
     level,
     model: 'claude-haiku-5-5',
     systemPrompt: 'S',
@@ -31,8 +42,8 @@ function options(level: Level) {
 }
 
 /** The permission-relevant part of the options, as plain JSON. */
-function snapshotOf(level: Level) {
-  const o = options(level);
+function snapshotOf(level: Level, extra: { askOperator?: boolean } = {}) {
+  const o = options(level, extra);
   return {
     tools: o.tools,
     allowedTools: o.allowedTools,
@@ -41,7 +52,8 @@ function snapshotOf(level: Level) {
     settingSources: o.settingSources,
     strictMcpConfig: o.strictMcpConfig,
     persistSession: o.persistSession,
-    mcpServers: o.mcpServers,
+    // The in-process server holds an instance (not JSON): its key and type only.
+    mcpServers: Object.fromEntries(Object.entries(o.mcpServers ?? {}).map(([k, v]) => [k, { type: v.type ?? 'stdio' }])),
     hooks: o.hooks ?? null,
     sandbox: o.sandbox ?? null,
     // Host pass-through keys vary by machine (Windows/Linux) and are checked separately.
@@ -54,7 +66,11 @@ function snapshotOf(level: Level) {
 
 describe('RQ-4: SDK options come only from the level profile', () => {
   test('snapshot of the permission-relevant options (reviewed)', () => {
-    const current = Object.fromEntries(LEVELS.map((l) => [l, snapshotOf(l)]));
+    const current = {
+      ...Object.fromEntries(LEVELS.map((l) => [l, snapshotOf(l)])),
+      // plan 005, RQ-13: the read level of the tasks that declare ask_operator.
+      'read+ask_operator': snapshotOf('read', { askOperator: true }),
+    };
     if (process.env.FACTORY_UPDATE_SNAPSHOT === '1') writeFileSync(SNAPSHOT, `${JSON.stringify(current, null, 2)}\n`);
     assert.deepEqual(current, JSON.parse(readFileSync(SNAPSHOT, 'utf8')));
   });
@@ -123,5 +139,33 @@ describe('RQ-8: safety ceiling', () => {
   test('the gateway passes 2x the task ceiling as maxBudgetUsd (decision 37)', () => {
     assert.equal(SAFETY_CEILING_FACTOR, 2);
     assert.ok(TASKS.diagnostic.ceilingUsd * SAFETY_CEILING_FACTOR <= 0.1, 'smoke run cap (RQ-16)');
+  });
+});
+
+describe('plan 005 RQ-13: ask_operator', () => {
+  test('adds exactly one allowed tool, by its full name, and one in-process server; nothing else changes', () => {
+    const base = options('read');
+    const ask = options('read', { askOperator: true });
+    assert.deepEqual(ask.allowedTools, [...(base.allowedTools ?? []), ASK_OPERATOR_TOOL]);
+    assert.equal(ASK_OPERATOR_TOOL, 'mcp__factory__ask_operator');
+    assert.deepEqual(Object.keys(ask.mcpServers ?? {}), ['factory']);
+    assert.equal((ask.mcpServers?.factory as { type: string } | undefined)?.type, 'sdk');
+    assert.deepEqual(ask.tools, base.tools);
+    assert.deepEqual(ask.disallowedTools, base.disallowedTools);
+    assert.equal(ask.canUseTool, denyAll);
+    assert.equal(ask.permissionMode, 'dontAsk');
+    assert.ok(!(base.allowedTools ?? []).includes(ASK_OPERATOR_TOOL), 'never without the task declaring it');
+  });
+
+  test('the handler records up to the limit and always tells the agent to stop', () => {
+    const sink: OperatorQuestion[] = [];
+    const q = { question: 'Q?', why: 'W', options: ['a'] };
+    const first = recordOperatorQuestion(sink, 2, q);
+    assert.equal(first.isError, undefined);
+    assert.match(first.content[0]?.text ?? '', /waiting_for_operator/);
+    recordOperatorQuestion(sink, 2, q);
+    const third = recordOperatorQuestion(sink, 2, q);
+    assert.equal(third.isError, true);
+    assert.equal(sink.length, 2);
   });
 });

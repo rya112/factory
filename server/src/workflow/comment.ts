@@ -26,7 +26,7 @@ export function triageMarker(runId: string): string {
  */
 // Control and invisible formatting characters (bidi overrides, zero-width, soft hyphen, fillers,
 // variation selectors, grapheme joiner): they can hide a mention or a link from the patterns below.
-const INVISIBLE =
+export const INVISIBLE =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: removing control characters is the point.
   /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0]|[\ufe00-\ufe0f]|\u034f/g;
 
@@ -190,5 +190,47 @@ export function buildPlanClosedComment(prNumber: number): string {
     `The plan in #${pr} was closed without merging. The issue is back to ready; a new plan can be started.`,
     '',
     `<!-- factory:plan-closed pr=${pr} -->`,
+  ].join('\n');
+}
+
+/**
+ * Issue comment when the plan task asked the operator (plan 005, RQ-14). The questions are cleaned
+ * like any field; if one cannot be published safely, the comment only says how many there are.
+ */
+export function buildPlanQuestionsComment(questions: readonly string[]): string {
+  if (!questions.length) throw new CommentError('no questions');
+  const lines: string[] = [];
+  try {
+    for (const q of questions.slice(0, 3)) {
+      const clean = sanitizeLine(q, MAX_QUESTION_CHARS);
+      assertPlain(clean, new Set());
+      if (clean) lines.push(`- ${clean}`);
+    }
+  } catch (e) {
+    if (!(e instanceof CommentError)) throw e;
+    lines.length = 0;
+  }
+  const n = questions.length;
+  return [
+    PLAN_NOTE,
+    '',
+    lines.length
+      ? 'Before planning this issue, the Factory asked the operator:'
+      : `Before planning this issue, the Factory asked the operator ${n} question${n === 1 ? '' : 's'}.`,
+    ...(lines.length ? ['', ...lines] : []),
+    '',
+    'The plan continues after the answer.',
+    '',
+    '<!-- factory:plan-questions -->',
+  ].join('\n');
+}
+
+/** Issue comment when the operator did not answer in time: planning stops (plan 005, RQ-14). */
+export function buildPlanQuestionsExpiredComment(): string {
+  return [
+    'The Factory needed an answer from the operator to plan this issue and did not get one in time, so planning stopped.',
+    'More information is needed before a plan can be written.',
+    '',
+    '<!-- factory:plan-questions-expired -->',
   ].join('\n');
 }

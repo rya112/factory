@@ -34,6 +34,8 @@ export class FakeEngine implements ModelEngine {
       usage: o.usage ?? { ...ZERO_USAGE },
       durationMs: 1,
       ...(o.error ? { error: o.error } : {}),
+      // Questions only reach the result when the request offered the tool, as with the SDK.
+      ...(o.questions && req.operatorQuestions ? { questions: o.questions.slice(0, req.operatorQuestions.max) } : {}),
     };
   }
 }

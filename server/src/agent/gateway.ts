@@ -12,7 +12,7 @@
 
 import { Ajv, type ValidateFunction } from 'ajv';
 import { TASKS, type TaskDefinition, type TaskId } from './catalog/index.ts';
-import type { EngineResult, ModelEngine } from './engine/engine.ts';
+import type { EngineResult, ModelEngine, OperatorQuestion } from './engine/engine.ts';
 import type { RefusalStatus, RunFinish, RunIdentity, RunLedger, RunStatus } from './ledger.ts';
 import { mask, maskDeep } from './masking.ts';
 import { buildPrompt, loadTemplate, PromptError } from './prompt.ts';
@@ -35,6 +35,11 @@ export type RunInput<C extends Catalog, T extends keyof C & string> = {
   subject?: string;
   /** Repository checkout (read level only). */
   workdir?: string;
+  /**
+   * Tasks that declare askOperator: false withholds the tool for this run (e.g. the plan already
+   * used its rounds of questions). It can only take the tool away, never add it to another task.
+   */
+  allowQuestions?: boolean;
 };
 
 export interface RunOutcome {
@@ -44,6 +49,8 @@ export interface RunOutcome {
   costUsd: number;
   /** Masked, short. */
   error?: string;
+  /** Questions recorded by ask_operator (masked); only for tasks that declare it. */
+  questions?: OperatorQuestion[];
 }
 
 export interface GatewayDeps<C extends Catalog> {
@@ -97,7 +104,7 @@ export class AgentGateway<C extends Catalog = typeof TASKS> {
         if (typeof v !== 'string') throw new PromptError(`data ${k} must be a string`);
         masked[k] = mask(v);
       }
-      prompt = buildPrompt({ id, task, data: masked, template: this.#templates(id, task.promptVersion) });
+      prompt = buildPrompt({ id, task, data: masked, template: this.#templates(task.prompt ?? id, task.promptVersion) });
     } catch (err) {
       if (err instanceof PromptError) return this.#refuse(identity, 'invalid_input', err.message);
       throw err;
@@ -109,7 +116,8 @@ export class AgentGateway<C extends Catalog = typeof TASKS> {
     if (!start.ok) return { runId: start.runId, status: 'budget_exceeded', costUsd: 0, error: 'budget exceeded' };
     const runId = start.runId;
 
-    // 5. Run.
+    // 5. Run. ask_operator only for tasks of the catalog that declare it.
+    const questionsOffered = task.askOperator && input.allowQuestions !== false ? { max: task.askOperator.maxQuestions } : undefined;
     let result: EngineResult;
     try {
       result = await engine.run(
@@ -124,6 +132,7 @@ export class AgentGateway<C extends Catalog = typeof TASKS> {
           outputSchema: task.outputSchema,
           ...(input.workdir ? { cwd: input.workdir } : {}),
           timeoutMs: RUN_TIMEOUT_MS,
+          ...(questionsOffered ? { operatorQuestions: questionsOffered } : {}),
         },
         (e) => this.#ledger.event(runId, maskDeep(e)),
       );
@@ -141,12 +150,16 @@ export class AgentGateway<C extends Catalog = typeof TASKS> {
     // 6. Validation and 7. record.
     const finish = this.#finish(result, validate);
     await this.#ledger.finish(runId, finish);
+    const questions = questionsOffered
+      ? (result.questions ?? []).slice(0, questionsOffered.max).map((q) => maskDeep(q) as OperatorQuestion)
+      : undefined;
     return {
       runId,
       status: finish.status,
       costUsd: finish.costUsd,
       ...(finish.status === 'ok' ? { output: finish.output } : {}),
       ...(finish.error ? { error: finish.error } : {}),
+      ...(questions ? { questions } : {}),
     };
   }
 

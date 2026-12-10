@@ -23,11 +23,113 @@ export interface TaskDefinition<V extends string = string> {
   maxTurns: number;
   /** JSON Schema of the structured output. */
   outputSchema: Record<string, unknown>;
+  /** Prompt folder when it is another task's (variants of one task with another model). Default: the id. */
+  prompt?: string;
+  /** Offers the ask_operator tool (decision 35), with at most this many questions per run. */
+  askOperator?: { maxQuestions: number };
 }
 
 function defineTask<const V extends string>(t: TaskDefinition<V>): TaskDefinition<V> {
   return t;
 }
+
+const str = (max: number, min = 0) => ({ type: 'string', minLength: min, maxLength: max });
+const REQUIREMENT_ID = { type: 'string', pattern: '^RQ-[1-9][0-9]?$' };
+
+/**
+ * Output of the `plan` task (plan 005, section 4.2, D-3). Closed and limited: the Factory builds the
+ * document from these fields and sanitizes every one (workflow/plan-document.ts). Fields that do not
+ * apply to the status are empty.
+ */
+const PLAN_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    status: { type: 'string', enum: ['plan', 'waiting_for_operator', 'cannot_plan'] },
+    summary: str(600),
+    currentState: str(3000),
+    alternatives: {
+      type: 'array',
+      maxItems: 4,
+      items: {
+        type: 'object',
+        properties: { name: str(80, 1), pros: str(400), cons: str(400) },
+        required: ['name', 'pros', 'cons'],
+        additionalProperties: false,
+      },
+    },
+    decision: {
+      type: 'object',
+      properties: { choice: str(80), reason: str(1000), adrRecommended: { type: 'boolean' } },
+      required: ['choice', 'reason', 'adrRecommended'],
+      additionalProperties: false,
+    },
+    requirements: {
+      type: 'array',
+      maxItems: 30,
+      items: {
+        type: 'object',
+        properties: { id: REQUIREMENT_ID, text: str(400, 1) },
+        required: ['id', 'text'],
+        additionalProperties: false,
+      },
+    },
+    risks: {
+      type: 'array',
+      maxItems: 10,
+      items: {
+        type: 'object',
+        properties: { risk: str(300, 1), mitigation: str(300, 1) },
+        required: ['risk', 'mitigation'],
+        additionalProperties: false,
+      },
+    },
+    security: str(1500),
+    tests: {
+      type: 'array',
+      maxItems: 30,
+      items: {
+        type: 'object',
+        properties: { requirement: REQUIREMENT_ID, how: str(300, 1) },
+        required: ['requirement', 'how'],
+        additionalProperties: false,
+      },
+    },
+    acceptance: { type: 'array', maxItems: 15, items: str(300, 1) },
+    rollback: str(800),
+    sketch: {
+      type: 'object',
+      properties: {
+        included: { type: 'boolean' },
+        reason: str(300),
+        kind: { type: 'string', enum: ['mermaid', 'pseudocode', 'none'] },
+        content: str(4000),
+      },
+      required: ['included', 'reason', 'kind', 'content'],
+      additionalProperties: false,
+    },
+    files: { type: 'array', maxItems: 40, items: str(200, 1) },
+    cannotPlanReason: str(300),
+  },
+  required: [
+    'status',
+    'summary',
+    'currentState',
+    'alternatives',
+    'decision',
+    'requirements',
+    'risks',
+    'security',
+    'tests',
+    'acceptance',
+    'rollback',
+    'sketch',
+    'files',
+    'cannotPlanReason',
+  ],
+  additionalProperties: false,
+} as const;
+
+const PLAN_VARIABLES = ['issue', 'body', 'comments', 'triage', 'known_issues', 'operator_answers', 'language', 'code'] as const;
 
 export const TASKS = {
   /** Proves the whole path (gateway, SDK, cost, validation) with the cheapest possible run. */
@@ -108,6 +210,37 @@ export const TASKS = {
       additionalProperties: false,
     },
   }),
+  /**
+   * Implementation plan of a ready issue (plan 005, RQ-8, D-3, D-4). Read level, in the read-only
+   * checkout. May ask the operator (ask_operator, D-5). The Factory builds and sanitizes the
+   * document from the closed output; the model never writes the published text.
+   */
+  plan: defineTask({
+    description: 'Implementation plan of a validated issue, read against the code; may ask the operator a question.',
+    promptVersion: 1,
+    variables: PLAN_VARIABLES,
+    model: 'claude-sonnet-5-5',
+    effort: 'high',
+    level: 'read',
+    ceilingUsd: 2,
+    maxTurns: 40,
+    outputSchema: PLAN_OUTPUT_SCHEMA,
+    askOperator: { maxQuestions: 3 },
+  }),
+  /** The same plan for large (effort L) or sensitive issues (D-4): Opus, medium effort, higher ceiling. */
+  plan_large: defineTask({
+    description: 'Implementation plan of a large or sensitive validated issue (stronger model, higher ceiling).',
+    promptVersion: 1,
+    prompt: 'plan',
+    variables: PLAN_VARIABLES,
+    model: 'claude-opus-5-5',
+    effort: 'medium',
+    level: 'read',
+    ceilingUsd: 5,
+    maxTurns: 40,
+    outputSchema: PLAN_OUTPUT_SCHEMA,
+    askOperator: { maxQuestions: 3 },
+  }),
 } as const;
 
 export type TaskId = keyof typeof TASKS;
@@ -119,6 +252,11 @@ export const TASK_IDS = Object.keys(TASKS) as TaskId[];
 
 export function isTaskId(id: string): id is TaskId {
   return Object.hasOwn(TASKS, id);
+}
+
+/** Prompt folder of a task (its own id unless it shares another task's prompt). */
+export function promptIdOf(id: TaskId): string {
+  return (TASKS[id] as TaskDefinition).prompt ?? id;
 }
 
 /** Path of the prompt file of a task, relative to this folder. */

@@ -48,6 +48,28 @@ const TEST_TASKS = {
     maxTurns: 10,
     outputSchema: schema,
   },
+  asker: {
+    description: 'Test task at level read that may ask the operator.',
+    promptVersion: 1,
+    variables: ['text'],
+    model: 'claude-haiku-5-5',
+    level: 'read',
+    ceilingUsd: 1,
+    maxTurns: 10,
+    outputSchema: schema,
+    askOperator: { maxQuestions: 2 },
+  },
+  shared: {
+    description: 'Test task that reuses the prompt of another task.',
+    promptVersion: 1,
+    prompt: 'echo',
+    variables: ['text'],
+    model: 'claude-haiku-5-5',
+    level: 'none',
+    ceilingUsd: 0.5,
+    maxTurns: 4,
+    outputSchema: schema,
+  },
 } as const satisfies Record<string, TaskDefinition>;
 
 const SECRET = ['gh', 'p_', 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('');
@@ -241,5 +263,48 @@ describe('RQ-14: without an API key the gateway refuses and nothing else breaks'
         (e: Error) => e instanceof ConfigError && !e.message.includes(bad.trim()),
       );
     }
+  });
+});
+
+describe('plan 005 RQ-13: ask_operator only for the tasks that declare it', () => {
+  const q = { question: 'Which export format?', why: 'Changes the design', options: ['CSV', 'JSON'] };
+
+  test('declared: the engine is asked to offer it, with the limit; the questions come back masked', async () => {
+    const { engine, gateway } = setup({ output: { answer: 'waiting' }, questions: [q, { ...q, question: `token ${SECRET}` }, q] });
+    const r = await gateway.run({ task: 'asker', data: { text: 'x' }, workdir: '/w' });
+    assert.equal(r.status, 'ok');
+    assert.deepEqual(engine.requests[0]?.operatorQuestions, { max: 2 });
+    assert.equal(r.questions?.length, 2, 'at most the limit');
+    assert.ok(!JSON.stringify(r.questions).includes(SECRET), 'masked');
+  });
+
+  test('allowQuestions false withholds the tool for that run', async () => {
+    const { engine, gateway } = setup({ output: { answer: 'x' }, questions: [q] });
+    const r = await gateway.run({ task: 'asker', data: { text: 'x' }, workdir: '/w', allowQuestions: false });
+    assert.equal(engine.requests[0]?.operatorQuestions, undefined);
+    assert.equal(r.questions, undefined);
+  });
+
+  test('a task that does not declare it never gets it, even when the caller asks', async () => {
+    const { engine, gateway } = setup({ output: { answer: 'x' }, questions: [q] });
+    const r = await gateway.run({ task: 'reader', data: { text: 'x' }, workdir: '/w', allowQuestions: true });
+    assert.equal(engine.requests[0]?.operatorQuestions, undefined);
+    assert.equal(r.questions, undefined);
+  });
+
+  test("a task may reuse another task's prompt file", async () => {
+    const seen: string[] = [];
+    const ledger = new MemoryLedger();
+    const gateway = new AgentGateway({
+      engine: new FakeEngine({ output: { answer: 'hi' } }),
+      ledger,
+      tasks: TEST_TASKS,
+      templates: (id) => {
+        seen.push(id);
+        return 'Task: process {{text}}.';
+      },
+    });
+    assert.equal((await gateway.run({ task: 'shared', data: { text: 'x' } })).status, 'ok');
+    assert.deepEqual(seen, ['echo']);
   });
 });

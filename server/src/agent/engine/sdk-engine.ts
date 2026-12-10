@@ -7,9 +7,26 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type McpServerConfig, type Options, type PermissionResult, query, type SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
-import { permissionProfile } from '../permissions.ts';
-import { type EngineEvent, type EngineRequest, type EngineResult, type ModelEngine, ZERO_USAGE } from './engine.ts';
+import {
+  createSdkMcpServer,
+  type McpServerConfig,
+  type Options,
+  type PermissionResult,
+  query,
+  type SDKResultMessage,
+  tool,
+} from '@anthropic-ai/claude-agent-sdk';
+import { z } from 'zod';
+import { ASK_OPERATOR_TOOL, OPERATOR_MCP_SERVER, permissionProfile } from '../permissions.ts';
+import {
+  type EngineEvent,
+  type EngineRequest,
+  type EngineResult,
+  type ModelEngine,
+  type OperatorQuestion,
+  OPERATOR_QUESTION_LIMITS as Q,
+  ZERO_USAGE,
+} from './engine.ts';
 
 /** Environment variables passed through to the SDK process; everything else is dropped (RNF1). */
 export const PASS_THROUGH_ENV = ['PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'TZ'];
@@ -23,7 +40,7 @@ export async function denyAll(): Promise<PermissionResult> {
   return { behavior: 'deny', message: DENY_MESSAGE };
 }
 
-export interface SdkOptionsInput extends Omit<EngineRequest, 'userPrompt' | 'timeoutMs' | 'cwd' | 'outputSchema'> {
+export interface SdkOptionsInput extends Omit<EngineRequest, 'userPrompt' | 'timeoutMs' | 'cwd' | 'outputSchema' | 'operatorQuestions'> {
   cwd: string;
   /** Private HOME for this run (CLAUDE_CONFIG_DIR inside it). */
   home: string;
@@ -33,6 +50,8 @@ export interface SdkOptionsInput extends Omit<EngineRequest, 'userPrompt' | 'tim
   apiBaseUrl?: string;
   /** MCP servers of the task (GitHub read-only MCP from stage 3; fake MCP in tests). */
   mcpServers?: Record<string, McpServerConfig>;
+  /** The in-process ask_operator server (askOperatorServer), only for tasks that declare it. */
+  askOperator?: McpServerConfig;
   stderr?: (data: string) => void;
   abortController?: AbortController;
 }
@@ -58,19 +77,66 @@ export function buildEnv(input: Pick<SdkOptionsInput, 'home' | 'apiKey' | 'apiBa
   return env;
 }
 
+export function askOperatorDescription(max: number): string {
+  return `Ask the human operator one question you cannot answer from the issue, the code or the data you were given, when the answer changes the plan. Use it only for decisions that belong to the operator (scope, trade-offs, product behavior), never for things you can find in the repository. The question is recorded; after asking, stop working and return the structured output with status "waiting_for_operator". At most ${max} questions per run.`;
+}
+
+/** The tool's handler: records the question if under the limit, and always tells the agent to stop. */
+export function recordOperatorQuestion(
+  sink: OperatorQuestion[],
+  max: number,
+  args: OperatorQuestion,
+): { content: { type: 'text'; text: string }[]; isError?: boolean } {
+  if (sink.length >= max) {
+    return {
+      content: [{ type: 'text', text: 'Question limit reached; nothing recorded. Stop and return the structured output now.' }],
+      isError: true,
+    };
+  }
+  sink.push({ question: args.question, why: args.why, options: [...args.options] });
+  return {
+    content: [
+      {
+        type: 'text',
+        text: `Question ${sink.length} recorded for the operator. Do not continue the plan: ask any other essential question now, then return the structured output with status "waiting_for_operator".`,
+      },
+    ],
+  };
+}
+
+/**
+ * In-process MCP server with the single ask_operator tool (plan 005, RQ-13, D-5). The handler only
+ * records the question in `sink` and answers that the agent must stop: it approves nothing, runs
+ * nothing and reaches no network or file.
+ */
+export function askOperatorServer(sink: OperatorQuestion[], max: number): McpServerConfig {
+  const ask = tool(
+    'ask_operator',
+    askOperatorDescription(max),
+    {
+      question: z.string().min(1).max(Q.question),
+      why: z.string().min(1).max(Q.why),
+      options: z.array(z.string().min(1).max(Q.option)).max(Q.options),
+    },
+    async (args) => recordOperatorQuestion(sink, max, args),
+  );
+  return createSdkMcpServer({ name: OPERATOR_MCP_SERVER, version: '1.0.0', tools: [ask] });
+}
+
 export function buildSdkOptions(input: SdkOptionsInput): Options {
   const profile = permissionProfile(input.level);
   return {
-    // Permissions: only from the level profile (copies, so nobody mutates the shared lists).
+    // Permissions: only from the level profile (copies, so nobody mutates the shared lists), plus
+    // the exact ask_operator tool name when the task declares it.
     tools: [...(profile.tools as string[])],
-    allowedTools: [...(profile.allowedTools ?? [])],
+    allowedTools: [...(profile.allowedTools ?? []), ...(input.askOperator ? [ASK_OPERATOR_TOOL] : [])],
     disallowedTools: [...(profile.disallowedTools ?? [])],
     permissionMode: 'dontAsk',
     canUseTool: denyAll,
     // No configuration from the repository or the machine (finding F-6).
     settingSources: [],
     strictMcpConfig: true,
-    mcpServers: input.mcpServers ?? {},
+    mcpServers: { ...(input.mcpServers ?? {}), ...(input.askOperator ? { [OPERATOR_MCP_SERVER]: input.askOperator } : {}) },
     persistSession: false,
     env: buildEnv(input),
     cwd: input.cwd,
@@ -106,10 +172,14 @@ export class SdkEngine implements ModelEngine {
     const timer = setTimeout(() => abort.abort(), req.timeoutMs);
     let stderr = '';
     let result: SDKResultMessage | undefined;
+    const questions: OperatorQuestion[] = [];
+    const withQuestions = (r: EngineResult): EngineResult => (req.operatorQuestions ? { ...r, questions } : r);
 
     try {
+      const { operatorQuestions, ...rest } = req;
       const options = buildSdkOptions({
-        ...req,
+        ...rest,
+        ...(operatorQuestions ? { askOperator: askOperatorServer(questions, operatorQuestions.max) } : {}),
         cwd,
         home,
         apiKey: this.#apiKey,
@@ -125,16 +195,16 @@ export class SdkEngine implements ModelEngine {
       }
     } catch (err) {
       // The SDK throws after yielding an error result (e.g. max turns): the result says what happened.
-      if (result && !abort.signal.aborted) return fromResult(result, started);
+      if (result && !abort.signal.aborted) return withQuestions(fromResult(result, started));
       const reason = abort.signal.aborted ? 'timeout' : `sdk error: ${(err as Error).message}`;
-      return failure(reason, started, result, stderr);
+      return withQuestions(failure(reason, started, result, stderr));
     } finally {
       clearTimeout(timer);
       rmSync(home, { recursive: true, force: true, maxRetries: 3 });
     }
 
-    if (!result) return failure('no result message', started, undefined, stderr);
-    return fromResult(result, started);
+    if (!result) return withQuestions(failure('no result message', started, undefined, stderr));
+    return withQuestions(fromResult(result, started));
   }
 }
 

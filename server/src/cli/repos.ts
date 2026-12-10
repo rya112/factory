@@ -4,6 +4,7 @@
 //   npm run repos -- enable owner/name
 //   npm run repos -- disable owner/name
 //   npm run repos -- set owner/name auto-reorder on|off
+//   npm run repos -- set owner/name plan-language en|pt-BR
 // In Docker: docker compose run --rm worker node server/src/cli/repos.ts enable owner/name
 
 import { recordAudit } from '../agent/audit.ts';
@@ -13,9 +14,12 @@ import { createPool, type Pool } from '../db/pool.ts';
 import { GitHubClient } from '../github/client.ts';
 import { loadGitHubConfig } from '../github/config.ts';
 import { disableRepository, discover, enableRepository, findRepository, listRepositories, RepositoryError } from '../github/repos.ts';
+import { setPlanLanguage } from '../workflow/plan.ts';
+import { PLAN_LANGUAGES, type PlanLanguage } from '../workflow/plan-document.ts';
 import { setAutoReorder } from '../workflow/priority.ts';
 
-const USAGE = 'usage: repos list | discover | enable <owner/name> | disable <owner/name> | set <owner/name> auto-reorder on|off';
+const USAGE =
+  'usage: repos list | discover | enable <owner/name> | disable <owner/name> | set <owner/name> auto-reorder on|off | set <owner/name> plan-language en|pt-BR';
 
 function client(): GitHubClient {
   const { app } = loadGitHubConfig();
@@ -62,6 +66,19 @@ async function run(pool: Pool, [cmd, arg, ...rest]: string[]): Promise<void> {
     }
     case 'set': {
       const [key, value] = rest;
+      if (arg && key === 'plan-language') {
+        if (!PLAN_LANGUAGES.includes(value as PlanLanguage)) throw new RepositoryError(USAGE);
+        const repo = await findRepository(pool, arg);
+        await setPlanLanguage(pool, repo.id, value as PlanLanguage);
+        await recordAudit(pool, {
+          actor: 'operator',
+          action: 'repository.settings_changed',
+          repo: `${repo.owner}/${repo.name}`,
+          details: { planLanguage: value },
+        });
+        console.log(`${repo.owner}/${repo.name}: plans in ${value}`);
+        return;
+      }
       if (!arg || key !== 'auto-reorder' || (value !== 'on' && value !== 'off')) throw new RepositoryError(USAGE);
       const repo = await findRepository(pool, arg);
       await setAutoReorder(pool, repo.id, value === 'on');

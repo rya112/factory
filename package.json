@@ -26,7 +26,9 @@
     "repos": "npm run repos --workspace server --",
     "github:smoke": "npm run github:smoke --workspace server --",
     "issues": "npm run issues --workspace server --",
-    "triage:smoke": "npm run triage:smoke --workspace server --"
+    "triage:smoke": "npm run triage:smoke --workspace server --",
+    "plans": "npm run plans --workspace server --",
+    "plan:smoke": "npm run plan:smoke --workspace server --"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10"
