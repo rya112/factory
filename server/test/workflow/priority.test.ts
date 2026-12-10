@@ -205,7 +205,7 @@ describe('plan 004 PR 3: prioritization run', { skip: skipWithoutDb }, () => {
   const wf = async (n: number) => (await db.pool.query('SELECT * FROM issue_workflow WHERE number = $1', [n])).rows[0];
 
   test('RQ-17 to RQ-19: order, bands written only where they change, blocked issues out of the order', async () => {
-    const r = await prioritize();
+    const r = await prioritize({ confirm: true });
     assert.equal(r.status, 'done');
     if (r.status !== 'done') return;
     assert.equal(r.mode, 'applied');
@@ -231,6 +231,7 @@ describe('plan 004 PR 3: prioritization run', { skip: skipWithoutDb }, () => {
     const w2 = await wf(2);
     assert.deepEqual([w2.priority_score, w2.priority_rank, w2.priority_band, w2.priority_blocked], [63, 1, 'p1', false]);
     assert.equal((await wf(3)).priority_blocked, true);
+    assert.equal((await wf(7)).priority_band, 'p3', 'right band already on GitHub: recorded without a write');
     const stored = (await db.pool.query('SELECT components FROM priority_scores WHERE number = 2')).rows[0].components;
     assert.equal(stored.impact.reason, '20 reactions, 0 comments');
 
@@ -242,7 +243,7 @@ describe('plan 004 PR 3: prioritization run', { skip: skipWithoutDb }, () => {
   });
 
   test('RQ-23: the state never changes; rejected issues and PRs stay out', async () => {
-    const r = await prioritize();
+    const r = await prioritize({ confirm: true });
     assert.ok(r.status === 'done');
     assert.ok(!r.issues.some((i) => i.number === 5 || i.number === 6));
     assert.equal((await wf(2)).state, 'triage');
@@ -252,7 +253,7 @@ describe('plan 004 PR 3: prioritization run', { skip: skipWithoutDb }, () => {
   });
 
   test('RQ-22: stalled issues are flagged by band', async () => {
-    const r = await prioritize();
+    const r = await prioritize({ confirm: true });
     assert.ok(r.status === 'done');
     assert.deepEqual(
       r.issues.filter((i) => i.stalled).map((i) => i.number),
@@ -280,7 +281,7 @@ describe('plan 004 PR 3: prioritization run', { skip: skipWithoutDb }, () => {
     await setAutoReorder(db.pool, (await repo()).id, false);
     const writes = labelWrites();
     const s = await prioritize();
-    assert.ok(s.status === 'done' && s.mode === 'suggested' && s.labelsChanged === 0);
+    assert.ok(s.status === 'done' && s.mode === 'suggested' && s.suggestedBecause === 'auto_reorder_off' && s.labelsChanged === 0);
     assert.equal(labelWrites(), writes);
     assert.equal((await wf(2)).priority_band, null);
     assert.equal((await db.pool.query('SELECT count(*)::int AS n FROM priority_scores')).rows[0].n, 5, 'the suggestion is stored');
@@ -309,9 +310,47 @@ describe('plan 004 PR 3: prioritization run', { skip: skipWithoutDb }, () => {
     assert.equal((await db.pool.query('SELECT last_prioritized_on FROM repositories')).rows[0].last_prioritized_on, null);
   });
 
+  test('the first run of a repository is only a suggestion; the next ones apply', async () => {
+    const writes = labelWrites();
+    const first = await prioritize();
+    assert.ok(first.status === 'done' && first.mode === 'suggested' && first.suggestedBecause === 'first_run');
+    assert.equal(labelWrites(), writes, 'nothing written on GitHub');
+    await prioritize({ confirm: true });
+    const next = await prioritize();
+    assert.ok(next.status === 'done' && next.mode === 'applied' && next.suggestedBecause === null);
+  });
+
+  test('an issue that leaves the queue keeps no rank or score of an old run', async () => {
+    await prioritize({ confirm: true });
+    assert.equal((await wf(1)).priority_rank, 2);
+    await db.pool.query("UPDATE github_issues SET state = 'closed' WHERE number = 1");
+    await prioritize();
+    const w1 = await wf(1);
+    assert.deepEqual([w1.priority_rank, w1.priority_score], [null, null]);
+    assert.equal((await wf(2)).priority_rank, 1);
+  });
+
+  test('RQ-20: band changes left out by the quota keep the day open; the next hour tries again', async () => {
+    await db.pool.query(
+      "INSERT INTO priority_runs (repository_id, trigger, mode, blocking_source) VALUES (1, 'manual', 'applied', 'none')",
+    );
+    gh.quota.remaining = 501;
+    await client.getRepository(11, 'acme', 'api'); // 500 left: exactly the reserve, the run starts
+    const job = (iso: string) => runPrioritize({ pool: db.pool, client, timeZone: 'UTC', log: silent, now: () => new Date(iso) });
+    assert.equal(await job('2026-12-09T06:12:00Z'), 1);
+    const run = (await db.pool.query('SELECT labels_changed, labels_pending FROM priority_runs ORDER BY id DESC LIMIT 1')).rows[0];
+    assert.ok(run.labels_pending >= 1, 'some bands deferred by the quota');
+    assert.equal((await db.pool.query('SELECT last_prioritized_on FROM repositories')).rows[0].last_prioritized_on, null);
+
+    gh.quota.remaining = 4000;
+    await client.getRepository(11, 'acme', 'api');
+    assert.equal(await job('2026-12-09T07:12:00Z'), 1);
+    assert.ok((await db.pool.query('SELECT last_prioritized_on FROM repositories')).rows[0].last_prioritized_on);
+  });
+
   test('a band the safe write refuses (locked conversation) stays pending for the next run', async () => {
     issue(2).locked = true;
-    const r = await prioritize();
+    const r = await prioritize({ confirm: true });
     assert.ok(r.status === 'done');
     assert.deepEqual([r.labelsChanged, r.labelsPending], [1, 1]);
     assert.deepEqual(issue(2).labels, ['bug', 'factory:triaged']);
@@ -334,6 +373,9 @@ describe('plan 004 PR 3: prioritization run', { skip: skipWithoutDb }, () => {
       print: (l: string) => out.push(l),
     };
     await runIssuesCli(deps, ['prioritize', 'acme/api']);
+    assert.match(out[1] ?? '', /^suggestion only \(first run of this repository\): nothing written on GitHub; apply with --confirm$/);
+    out.length = 0;
+    await runIssuesCli(deps, ['prioritize', 'acme/api', '--confirm']);
     assert.match(out[0] ?? '', /^run \d+: 5 issues, 2 blocked, blocking from dependencies_and_sub_issues$/);
     assert.match(out[1] ?? '', /^bands applied: 2 label change\(s\)$/);
     out.length = 0;
@@ -343,5 +385,20 @@ describe('plan 004 PR 3: prioritization run', { skip: skipWithoutDb }, () => {
     assert.ok(out.some((l) => /severity 18\/30 \(bug, severity unknown\)/.test(l)));
     assert.ok(out.some((l) => /^blocked\s+#3/.test(l)));
     assert.ok(out.some((l) => /STALLED/.test(l)));
+  });
+
+  test('titles are printed without control characters (no terminal escape sequences)', async () => {
+    const esc = String.fromCharCode(27);
+    await prioritize({ confirm: true });
+    await db.pool.query('UPDATE github_issues SET title = $1 WHERE number = 2', [
+      `Crash${esc}[2J${esc}]0;owned${String.fromCharCode(7)} on save`,
+    ]);
+    const out: string[] = [];
+    const deps = { pool: db.pool, client, triage: () => ({}) as never, print: (l: string) => out.push(l) };
+    await runIssuesCli(deps, ['queue', 'acme/api']);
+    await runIssuesCli(deps, ['list', 'acme/api']);
+    const all = out.join('\n');
+    assert.ok(!all.includes(esc) && !all.includes(String.fromCharCode(7)));
+    assert.match(all, /Crash \[2J \]0;owned on save/);
   });
 });

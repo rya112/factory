@@ -13,6 +13,7 @@
 // same rules but never touches the state.
 
 import { createHash } from 'node:crypto';
+import type pg from 'pg';
 import { type Actor, recordAudit } from '../agent/audit.ts';
 import { mask } from '../agent/masking.ts';
 import type { Pool } from '../db/pool.ts';
@@ -20,7 +21,7 @@ import { type GitHubClient, GitHubError, type Issue } from '../github/client.ts'
 import { LABELS } from '../github/labels.ts';
 import type { RepositoryRow } from '../github/repos.ts';
 import { labelNames, upsertIssue } from '../github/sync.ts';
-import { canTransition, STATE_LABEL, stateFromLabels, type WorkflowState } from './states.ts';
+import { BAND_LABEL, BANDS, type Band, bandLabelsOf, canTransition, STATE_LABEL, stateFromLabels, type WorkflowState } from './states.ts';
 
 export class WorkflowError extends Error {
   constructor(message: string) {
@@ -93,13 +94,7 @@ export async function transition(pool: Pool, client: GitHubClient, req: Transiti
   for (const l of [...(req.addLabels ?? []), ...(req.removeLabels ?? [])]) {
     if (!(SIDE_LABELS as readonly string[]).includes(l)) throw new WorkflowError(`label ${l} cannot be set by a transition`);
   }
-  if (!Number.isSafeInteger(number) || number < 1) throw new WorkflowError('invalid issue number');
-  const full = `${repo.owner}/${repo.name}`;
-  // The Factory writes only to repositories the operator enabled and the App can still reach.
-  const fresh = await pool.query<{ ok: boolean }>('SELECT enabled AND accessible AND NOT archived AS ok FROM repositories WHERE id = $1', [
-    repo.id,
-  ]);
-  if (!fresh.rows[0]?.ok) throw new WorkflowError(`${full} is not enabled`);
+  const full = await assertWritable(pool, repo, number);
   const subject = `#${number}`;
   const base = { repo: full, subject, runId: req.runId ?? null };
 
@@ -111,123 +106,146 @@ export async function transition(pool: Pool, client: GitHubClient, req: Transiti
     await upsertIssue(pool, repo.id, first);
   }
 
-  // One transition per issue at a time: a session advisory lock on a single connection, with no
-  // transaction and no row lock held across the HTTP calls (the poller is never blocked). Each
-  // statement commits on its own, so audit events of writes already made survive any failure.
-  const c = await pool.connect();
   let wrote = false;
-  try {
-    await c.query('SELECT pg_advisory_lock($1::int, $2::int)', [repo.id, number]);
-    const current =
-      (
-        await c.query<{ state: WorkflowState }>('SELECT state FROM issue_workflow WHERE repository_id = $1 AND number = $2', [
+  return withIssueLock(pool, repo, number, async (c) => {
+    try {
+      const current =
+        (
+          await c.query<{ state: WorkflowState }>('SELECT state FROM issue_workflow WHERE repository_id = $1 AND number = $2', [
+            repo.id,
+            number,
+          ])
+        ).rows[0]?.state ?? 'backlog';
+
+      const cancel = async (reason: CancelReason, state: WorkflowState | 'conflict', details: Record<string, unknown> = {}) => {
+        await recordAudit(c, {
+          ...base,
+          actor: req.actor,
+          action: 'workflow.transition.cancelled',
+          details: { from, to, reason, current: state, ...details },
+        });
+        return { status: 'cancelled' as const, reason, state };
+      };
+
+      if (current !== from) return await cancel('state_changed', current);
+
+      const issue = await readIssue(client, repo, number);
+      if (issue === 'gone') return await cancel('gone', current);
+      await upsertIssue(c, repo.id, issue);
+      if (issue.pull_request !== undefined) return await cancel('pull_request', current);
+      if (issue.state !== 'open') return await cancel('closed', current);
+      if (issue.locked) return await cancel('locked', current);
+      if (req.expectedBodySha256 !== undefined && bodySha256(issue.body) !== req.expectedBodySha256) {
+        return await cancel('content_changed', current);
+      }
+
+      const labels = labelNames(issue.labels);
+      const onGitHub = stateFromLabels(labels);
+      if (onGitHub === 'conflict') return await cancel('labels_conflict', 'conflict', { labels });
+      if (onGitHub !== from) {
+        // GitHub wins, except where a label would stand in for a human decision: anyone with triage
+        // permission can add factory:ready, so it never counts as gate 1, and rejected stays terminal.
+        // Those divergences are only recorded, for the operator to resolve.
+        const adopt = onGitHub !== 'ready' && current !== 'rejected';
+        if (adopt) await setState(c, repo.id, number, onGitHub);
+        return await cancel('labels_changed', adopt ? onGitHub : current, { labels, onGitHub, adopted: adopt });
+      }
+
+      // Writes: add first, then remove, so a failure in between never leaves the issue without a state.
+      const add = from === to ? null : STATE_LABEL[to];
+      const remove = from === to ? null : STATE_LABEL[from];
+      const lowerNow = labels.map((l) => l.toLowerCase());
+      const sideAdd = (req.addLabels ?? []).filter((l) => !lowerNow.includes(l));
+      const sideRemove = (req.removeLabels ?? []).filter((l) => lowerNow.includes(l));
+      const writeAudit = (action: string, details: Record<string, unknown>) =>
+        recordAudit(c, { ...base, actor: req.actor, action, details });
+      const toAdd = [...(add ? [add] : []), ...sideAdd];
+      if (toAdd.length) {
+        wrote = true;
+        await client.addIssueLabels(repo.installation_id, repo.owner, repo.name, number, toAdd);
+        for (const label of toAdd) await writeAudit('github.write.label_added', { label });
+      }
+      for (const label of [...(remove ? [remove] : []), ...sideRemove]) {
+        wrote = true;
+        if (await client.removeIssueLabel(repo.installation_id, repo.owner, repo.name, number, label)) {
+          await writeAudit('github.write.label_removed', { label });
+        }
+      }
+      let commentId: number | undefined;
+      if (req.comment !== undefined) {
+        wrote = true;
+        const posted = await client.createIssueComment(repo.installation_id, repo.owner, repo.name, number, req.comment);
+        commentId = posted.id;
+        await writeAudit('github.write.comment_created', { commentId: posted.id, url: posted.html_url, length: req.comment.length });
+      }
+
+      const dropped = new Set<string>([...(remove ? [remove] : []), ...sideRemove]);
+      const newLabels = [...labels.filter((l) => !dropped.has(l.toLowerCase())), ...toAdd.filter((l) => !lowerNow.includes(l))];
+      await c.query('BEGIN');
+      try {
+        await c.query('UPDATE github_issues SET labels = $3, synced_at = now() WHERE repository_id = $1 AND number = $2', [
           repo.id,
           number,
-        ])
-      ).rows[0]?.state ?? 'backlog';
-
-    const cancel = async (reason: CancelReason, state: WorkflowState | 'conflict', details: Record<string, unknown> = {}) => {
-      await recordAudit(c, {
-        ...base,
-        actor: req.actor,
-        action: 'workflow.transition.cancelled',
-        details: { from, to, reason, current: state, ...details },
-      });
-      return { status: 'cancelled' as const, reason, state };
-    };
-
-    if (current !== from) return await cancel('state_changed', current);
-
-    const issue = await readIssue(client, repo, number);
-    if (issue === 'gone') return await cancel('gone', current);
-    await upsertIssue(c, repo.id, issue);
-    if (issue.pull_request !== undefined) return await cancel('pull_request', current);
-    if (issue.state !== 'open') return await cancel('closed', current);
-    if (issue.locked) return await cancel('locked', current);
-    if (req.expectedBodySha256 !== undefined && bodySha256(issue.body) !== req.expectedBodySha256) {
-      return await cancel('content_changed', current);
-    }
-
-    const labels = labelNames(issue.labels);
-    const onGitHub = stateFromLabels(labels);
-    if (onGitHub === 'conflict') return await cancel('labels_conflict', 'conflict', { labels });
-    if (onGitHub !== from) {
-      // GitHub wins, except where a label would stand in for a human decision: anyone with triage
-      // permission can add factory:ready, so it never counts as gate 1, and rejected stays terminal.
-      // Those divergences are only recorded, for the operator to resolve.
-      const adopt = onGitHub !== 'ready' && current !== 'rejected';
-      if (adopt) await setState(c, repo.id, number, onGitHub);
-      return await cancel('labels_changed', adopt ? onGitHub : current, { labels, onGitHub, adopted: adopt });
-    }
-
-    // Writes: add first, then remove, so a failure in between never leaves the issue without a state.
-    const add = from === to ? null : STATE_LABEL[to];
-    const remove = from === to ? null : STATE_LABEL[from];
-    const lowerNow = labels.map((l) => l.toLowerCase());
-    const sideAdd = (req.addLabels ?? []).filter((l) => !lowerNow.includes(l));
-    const sideRemove = (req.removeLabels ?? []).filter((l) => lowerNow.includes(l));
-    const writeAudit = (action: string, details: Record<string, unknown>) => recordAudit(c, { ...base, actor: req.actor, action, details });
-    const toAdd = [...(add ? [add] : []), ...sideAdd];
-    if (toAdd.length) {
-      wrote = true;
-      await client.addIssueLabels(repo.installation_id, repo.owner, repo.name, number, toAdd);
-      for (const label of toAdd) await writeAudit('github.write.label_added', { label });
-    }
-    for (const label of [...(remove ? [remove] : []), ...sideRemove]) {
-      wrote = true;
-      if (await client.removeIssueLabel(repo.installation_id, repo.owner, repo.name, number, label)) {
-        await writeAudit('github.write.label_removed', { label });
+          newLabels,
+        ]);
+        // A new question restarts the wait: only answers after it count (one answer, one re-triage).
+        await setState(c, repo.id, number, to, to === 'needs_info' && commentId !== undefined);
+        await recordAudit(c, {
+          ...base,
+          actor: req.actor,
+          action: 'workflow.transition',
+          details: {
+            from,
+            to,
+            ...(req.reason ? { reason: req.reason } : {}),
+            ...(commentId ? { commentId } : {}),
+            ...(sideAdd.length ? { added: sideAdd } : {}),
+            ...(sideRemove.length ? { removed: sideRemove } : {}),
+          },
+        });
+        await c.query('COMMIT');
+      } catch (err) {
+        await c.query('ROLLBACK').catch(() => {});
+        throw err;
       }
-    }
-    let commentId: number | undefined;
-    if (req.comment !== undefined) {
-      wrote = true;
-      const posted = await client.createIssueComment(repo.installation_id, repo.owner, repo.name, number, req.comment);
-      commentId = posted.id;
-      await writeAudit('github.write.comment_created', { commentId: posted.id, url: posted.html_url, length: req.comment.length });
-    }
-
-    const dropped = new Set<string>([...(remove ? [remove] : []), ...sideRemove]);
-    const newLabels = [...labels.filter((l) => !dropped.has(l.toLowerCase())), ...toAdd.filter((l) => !lowerNow.includes(l))];
-    await c.query('BEGIN');
-    try {
-      await c.query('UPDATE github_issues SET labels = $3, synced_at = now() WHERE repository_id = $1 AND number = $2', [
-        repo.id,
-        number,
-        newLabels,
-      ]);
-      // A new question restarts the wait: only answers after it count (one answer, one re-triage).
-      await setState(c, repo.id, number, to, to === 'needs_info' && commentId !== undefined);
-      await recordAudit(c, {
-        ...base,
-        actor: req.actor,
-        action: 'workflow.transition',
-        details: {
-          from,
-          to,
-          ...(req.reason ? { reason: req.reason } : {}),
-          ...(commentId ? { commentId } : {}),
-          ...(sideAdd.length ? { added: sideAdd } : {}),
-          ...(sideRemove.length ? { removed: sideRemove } : {}),
-        },
-      });
-      await c.query('COMMIT');
+      return { status: 'done', state: to, ...(commentId ? { commentId } : {}) };
     } catch (err) {
-      await c.query('ROLLBACK').catch(() => {});
+      if (wrote) {
+        // Part of the change may be on GitHub already: the next transition re-reads it and cancels if it diverged.
+        await recordAudit(c, {
+          ...base,
+          actor: req.actor,
+          action: 'workflow.transition.failed',
+          details: { from, to, error: mask((err as Error).message).slice(0, 500) },
+        }).catch(() => {});
+      }
       throw err;
     }
-    return { status: 'done', state: to, ...(commentId ? { commentId } : {}) };
-  } catch (err) {
-    if (wrote) {
-      // Part of the change may be on GitHub already: the next transition re-reads it and cancels if it diverged.
-      await recordAudit(c, {
-        ...base,
-        actor: req.actor,
-        action: 'workflow.transition.failed',
-        details: { from, to, error: mask((err as Error).message).slice(0, 500) },
-      }).catch(() => {});
-    }
-    throw err;
+  });
+}
+
+/** The Factory writes only to repositories the operator enabled and the App can still reach. */
+async function assertWritable(pool: Pool, repo: RepositoryRow, number: number): Promise<string> {
+  if (!Number.isSafeInteger(number) || number < 1) throw new WorkflowError('invalid issue number');
+  const full = `${repo.owner}/${repo.name}`;
+  const fresh = await pool.query<{ ok: boolean }>('SELECT enabled AND accessible AND NOT archived AS ok FROM repositories WHERE id = $1', [
+    repo.id,
+  ]);
+  if (!fresh.rows[0]?.ok) throw new WorkflowError(`${full} is not enabled`);
+  return full;
+}
+
+/**
+ * One write per issue at a time (state transitions and priority bands alike): a session advisory
+ * lock on a single connection, with no transaction and no row lock held across the HTTP calls (the
+ * poller is never blocked). Each statement commits on its own, so audit events of writes already
+ * made survive any failure.
+ */
+async function withIssueLock<T>(pool: Pool, repo: RepositoryRow, number: number, fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
+  const c = await pool.connect();
+  try {
+    await c.query('SELECT pg_advisory_lock($1::int, $2::int)', [repo.id, number]);
+    return await fn(c);
   } finally {
     await c.query('SELECT pg_advisory_unlock($1::int, $2::int)', [repo.id, number]).catch(() => {});
     c.release();
@@ -266,16 +284,6 @@ async function setState(
 
 // --- priority band (plan 004, PR 3, RQ-19, RQ-23) ---------------------------------------------------
 
-export const BANDS = ['p0', 'p1', 'p2', 'p3'] as const;
-export type Band = (typeof BANDS)[number];
-export const BAND_LABEL: Readonly<Record<Band, string>> = { p0: LABELS.p0, p1: LABELS.p1, p2: LABELS.p2, p3: LABELS.p3 };
-const BAND_LABELS = new Set<string>(Object.values(BAND_LABEL));
-
-/** Band labels among the labels of an issue (compared case-insensitively, like GitHub). */
-export function bandLabelsOf(labels: readonly string[]): string[] {
-  return labels.filter((l) => BAND_LABELS.has(l.toLowerCase()));
-}
-
 export type BandResult =
   | { status: 'done'; added: boolean; removed: string[] }
   | { status: 'unchanged' }
@@ -293,18 +301,11 @@ export async function setPriorityBand(
 ): Promise<BandResult> {
   const { repo, number, band } = req;
   if (!BANDS.includes(band)) throw new WorkflowError('invalid band');
-  if (!Number.isSafeInteger(number) || number < 1) throw new WorkflowError('invalid issue number');
-  const full = `${repo.owner}/${repo.name}`;
-  const fresh = await pool.query<{ ok: boolean }>('SELECT enabled AND accessible AND NOT archived AS ok FROM repositories WHERE id = $1', [
-    repo.id,
-  ]);
-  if (!fresh.rows[0]?.ok) throw new WorkflowError(`${full} is not enabled`);
+  const full = await assertWritable(pool, repo, number);
   const base = { repo: full, subject: `#${number}`, actor: req.actor };
   const details = req.runId !== undefined ? { priorityRun: req.runId } : {};
 
-  const c = await pool.connect();
-  try {
-    await c.query('SELECT pg_advisory_lock($1::int, $2::int)', [repo.id, number]);
+  return withIssueLock(pool, repo, number, async (c) => {
     const state = (
       await c.query<{ state: WorkflowState }>('SELECT state FROM issue_workflow WHERE repository_id = $1 AND number = $2', [
         repo.id,
@@ -350,10 +351,7 @@ export async function setPriorityBand(
     ]);
     await setBand(c, repo.id, number, band);
     return { status: 'done', added: add, removed };
-  } finally {
-    await c.query('SELECT pg_advisory_unlock($1::int, $2::int)', [repo.id, number]).catch(() => {});
-    c.release();
-  }
+  });
 }
 
 async function setBand(db: Pick<Pool, 'query'>, repositoryId: number, number: number, band: Band): Promise<void> {
