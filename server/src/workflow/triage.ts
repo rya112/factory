@@ -26,7 +26,7 @@ import type { RepositoryRow } from '../github/repos.ts';
 import { labelNames, upsertIssue } from '../github/sync.ts';
 import { buildNeedsInfoComment, CommentError } from './comment.ts';
 import { sensitivityRules } from './sensitivity.ts';
-import type { WorkflowState } from './states.ts';
+import { TRIAGE_STATES, type WorkflowState } from './states.ts';
 import { bodySha256, type TransitionResult, transition, WorkflowError } from './transition.ts';
 
 /** What a triage run sends and expects (catalog entry `triage`). */
@@ -265,7 +265,7 @@ export async function triageIssue(deps: TriageDeps, req: TriageRequest): Promise
       )
     ).rows[0];
     const from = row?.state ?? 'backlog';
-    if (from === 'ready' || from === 'rejected') return { status: 'skipped', reason: `the issue is ${from}` };
+    if (!TRIAGE_STATES.includes(from)) return { status: 'skipped', reason: `the issue is ${from}` };
 
     const comments = await client.listIssueComments(repo.installation_id, repo.owner, repo.name, number);
     if (req.trigger === 'author_answered') {

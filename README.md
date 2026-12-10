@@ -46,13 +46,13 @@ Sem chave, o Factory funciona, mas recusa toda tarefa de IA. Para ligar, coloque
 
 ### Conectar o GitHub
 
-O Factory usa uma **GitHub App** própria (sua), nunca um token pessoal. Ela lê o repositório e só **escreve** rótulos `factory:*` e comentários nas issues; nunca código, branches ou PRs.
+O Factory usa uma **GitHub App** própria (sua), nunca um token pessoal. Ela lê o repositório e só **escreve** rótulos `factory:*` e comentários nas issues e, para os planos, uma branch `factory/plan-*` com o arquivo `docs/plans/<N>-<slug>.md` e o PR dela. Nunca escreve código nem na branch padrão, e nunca faz merge: aprovar o plano é fazer o merge do PR (portão 2), sempre por uma pessoa.
 
 1. Abra **https://github.com/settings/apps/new** e preencha:
    - **GitHub App name:** um nome único, ex.: `factory-seu-usuario`;
    - **Homepage URL:** `http://localhost:8080`;
    - **Webhook:** desmarque **Active** (o Factory busca as novidades sozinho a cada 2 minutos);
-   - **Repository permissions**: `Issues` **Read and write**; `Checks`, `Contents`, `Metadata` e `Pull requests` **Read-only**. Nenhuma outra permissão;
+   - **Repository permissions**: `Issues`, `Contents` e `Pull requests` **Read and write**; `Checks` e `Metadata` **Read-only**. Nenhuma outra permissão (em especial, nunca `Workflows` nem `Administration`). A escrita em `Contents` e `Pull requests` só é pedida para o plano, com token restrito ao repositório;
    - **Where can this GitHub App be installed?** `Only on this account`.
 2. Clique em **Create GitHub App**. Anote o **App ID** que aparece no topo.
 3. Na mesma página, em **Private keys**, clique em **Generate a private key**. O navegador baixa um arquivo `.pem`.
@@ -68,7 +68,7 @@ O Factory usa uma **GitHub App** própria (sua), nunca um token pessoal. Ela lê
    GITHUB_APP_PRIVATE_KEY_FILE=/run/factory-secrets/github-app.pem
    ```
 6. Instale a App: na página da App, **Install App** → sua conta → **Only select repositories** → escolha os repositórios.
-7. **Proteja a branch padrão** de cada repositório: em **Settings → Rules → Rulesets**, crie uma regra para a branch padrão com **Require a pull request before merging**, **sem** a App na lista de bypass. Sem isso, o Factory sincroniza, mas não vai abrir PRs nesse repositório quando ganhar essa função.
+7. **Proteja a branch padrão** de cada repositório: em **Settings → Rules → Rulesets**, crie uma regra para a branch padrão com **Require a pull request before merging**, **sem** a App na lista de bypass. Sem isso, o Factory sincroniza e faz a triagem, mas **recusa escrever planos** nesse repositório (e registra a recusa na auditoria).
 8. Suba de novo (`docker compose up -d`) e ligue cada repositório:
    ```bash
    docker compose run --rm worker node server/src/cli/repos.ts list
@@ -76,9 +76,9 @@ O Factory usa uma **GitHub App** própria (sua), nunca um token pessoal. Ela lê
    ```
    Para parar de sincronizar um repositório: `... repos.ts disable seu-usuario/seu-repositorio`.
 
-   Ao ligar, o Factory cria no repositório os rótulos que usa (`factory:triaged`, `factory:needs-info`, `factory:ready`, `factory:rejected`, `factory:sensitive`, `factory:p0` a `factory:p3`). Rótulo que já existe não é alterado.
+   Ao ligar, o Factory cria no repositório os rótulos que usa (`factory:triaged`, `factory:needs-info`, `factory:ready`, `factory:planning`, `factory:plan-review`, `factory:plan-approved`, `factory:rejected`, `factory:sensitive`, `factory:p0` a `factory:p3`). Rótulo que já existe não é alterado.
 
-> **App criada antes, só com leitura?** Na página da App, em **Permissions & events**, mude `Issues` para **Read and write** e salve. Depois aceite a mudança em **Settings → Applications → Installed GitHub Apps → (a App) → Review request**. Até aceitar, o Factory continua sincronizando e avisa que não conseguiu criar os rótulos; ele tenta de novo a cada hora.
+> **App criada antes, com menos permissões?** Na página da App, em **Permissions & events**, deixe `Issues`, `Contents` e `Pull requests` em **Read and write** e salve. Depois aceite a mudança em **Settings → Applications → Installed GitHub Apps → (a App) → Review request**. Até aceitar, o Factory continua sincronizando e avisa que não conseguiu criar os rótulos; ele tenta de novo a cada hora.
 
 Além do polling a cada 2 minutos, o Factory faz uma **reconciliação de hora em hora**: confere as issues e PRs abertos e corrige o que escapou (issue fechada, apagada ou transferida). Quando a cota da API de uma instalação fica abaixo de 10%, a reconciliação espera; o polling continua, porque resposta sem mudança não gasta cota.
 
@@ -123,7 +123,17 @@ docker compose run --rm worker node server/src/cli/issues.ts unmark-sensitive se
 ```
 `reject` marca `factory:rejected` e **não fecha** a issue. Para ver o que a triagem faria sem publicar nada, acrescente `--dry-run` a `triage`.
 
-Se alguém mudar os rótulos `factory:*` direto no GitHub, o Factory segue o GitHub, com uma exceção: `factory:ready` colocado por outra pessoa não vale como portão 1.
+Se alguém mudar os rótulos `factory:*` direto no GitHub, o Factory segue o GitHub, com exceções: `factory:ready` colocado por outra pessoa não vale como portão 1, os rótulos de plano (`factory:planning`, `factory:plan-review`, `factory:plan-approved`) nunca são seguidos, e uma issue que já tem plano só sai do fluxo do plano por `factory:rejected`.
+
+### Plano e portão 2
+
+Uma issue em `ready` recebe um **plano**: o Factory cria a branch `factory/plan-<N>-<slug>` a partir da branch padrão, grava nela o arquivo `docs/plans/<N>-<slug>.md` e abre um PR para a branch padrão. A issue passa por `factory:planning` e, com o PR aberto, por `factory:plan-review`; um comentário na issue aponta o PR.
+
+- **Aprovar** o plano é fazer o **merge** do PR (portão 2). O Factory nunca faz merge; ele percebe o merge em até 5 minutos, marca `factory:plan-approved` e guarda o commit do merge e o plano como foi aprovado (edições feitas no PR valem).
+- **Descartar** é fechar o PR sem merge: a issue volta para `factory:ready`, e um novo plano usa outra branch (`...-v2`).
+- O Factory só escreve planos em repositório cuja branch padrão exige PR (passo 7 de "Conectar o GitHub"); sem isso, recusa e registra a recusa.
+
+O plano escrito pela IA chega na próxima versão; esta já traz os estados, os rótulos, a escrita segura e o portão 2.
 
 ### Priorização diária
 

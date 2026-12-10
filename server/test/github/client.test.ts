@@ -97,31 +97,44 @@ describe('GitHub client', () => {
   });
 
   describe('RQ-3: closed list of operations', () => {
-    test('the only writes are comments and labels on issues, all marked write; plus token exchange and read-only GraphQL', () => {
+    test('the only writes are issue comments/labels and plan branch/file/PR, each marked with its kind; plus token exchange and read-only GraphQL', () => {
       const nonGet = Object.entries(OPERATIONS)
         .filter(([, d]) => d.method !== 'GET')
         .map(([n]) => n);
       assert.deepEqual(nonGet.sort(), [
         'addIssueLabels',
+        'createBranchRef',
         'createInstallationToken',
         'createIssueComment',
         'createLabel',
+        'createPullRequest',
         'graphql',
+        'putFileContents',
         'removeIssueLabel',
       ]);
-      const marked = Object.entries(OPERATIONS)
-        .filter(([, d]) => 'write' in d && d.write)
-        .map(([n]) => n);
-      assert.deepEqual(marked.sort(), ['addIssueLabels', 'createIssueComment', 'createLabel', 'removeIssueLabel']);
-      for (const name of marked) {
+      const kind = (k: string) =>
+        Object.entries(OPERATIONS)
+          .filter(([, d]) => 'write' in d && d.write === k)
+          .map(([n]) => n)
+          .sort();
+      assert.deepEqual(kind('issues'), ['addIssueLabels', 'createIssueComment', 'createLabel', 'removeIssueLabel']);
+      assert.deepEqual(kind('plan'), ['createBranchRef', 'createPullRequest', 'putFileContents']);
+      for (const name of kind('issues')) {
         const d = OPERATIONS[name as keyof typeof OPERATIONS];
         assert.match(d.path, /^\/repos\/\{owner\}\/\{repo\}\/(labels|issues\/\{issue_number\}\/(comments|labels(\/\{label\})?))$/, name);
       }
-      // Nothing that closes, edits or deletes an issue, merges, or touches code or branches.
-      for (const d of Object.values(OPERATIONS)) {
-        assert.doesNotMatch(d.path, /merge|contents|git\/|pulls|branches\/\{branch\}\/protection/);
-        assert.notEqual(d.method as string, 'PATCH');
-        assert.notEqual(d.method as string, 'PUT');
+      assert.deepEqual(
+        kind('plan').map((n) => `${OPERATIONS[n as keyof typeof OPERATIONS].method} ${OPERATIONS[n as keyof typeof OPERATIONS].path}`),
+        ['POST /repos/{owner}/{repo}/git/refs', 'POST /repos/{owner}/{repo}/pulls', 'PUT /repos/{owner}/{repo}/contents/{plan_path}'],
+      );
+      // Nothing that closes, edits or deletes an issue or a PR, merges, updates or deletes a ref, or
+      // touches branch protection; PUT only for the plan file.
+      for (const [name, d] of Object.entries(OPERATIONS)) {
+        assert.doesNotMatch(d.path, /merge|git\/refs\/|protection|\/update-branch|\/dispatches|\/actions/, name);
+        assert.notEqual(d.method as string, 'PATCH', name);
+        if (d.method === 'PUT') assert.equal(name, 'putFileContents');
+        if (d.method === 'DELETE') assert.equal(name, 'removeIssueLabel');
+        if (/contents|pulls|git\//.test(d.path)) assert.ok(d.method === 'GET' || ('write' in d && d.write === 'plan'), name);
       }
     });
 
@@ -142,11 +155,15 @@ describe('GitHub client', () => {
       assert.deepEqual(methods.sort(), [
         'addIssueLabels',
         'contentsReadToken',
+        'createBranchRef',
         'createIssueComment',
         'createLabel',
+        'createPullRequest',
         'getBranch',
         'getBranchRules',
+        'getFileContents',
         'getIssue',
+        'getPullRequest',
         'getRepository',
         'itemStates',
         'listInstallationRepos',
@@ -154,8 +171,11 @@ describe('GitHub client', () => {
         'listIssueComments',
         'listIssues',
         'listOpenItems',
+        'listPullRequestReviews',
         'listRepoLabels',
+        'listReviewComments',
         'openIssueBlocks',
+        'putFileContents',
         'removeIssueLabel',
       ]);
     });

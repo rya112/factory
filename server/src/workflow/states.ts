@@ -1,9 +1,9 @@
-// Workflow states of an issue up to gate 1 (spec section 4; plan 004, RQ-3). Each state except
+// Workflow states of an issue up to gate 2 (spec section 4; plan 004, RQ-3; plan 005, RQ-1). Each state except
 // backlog has one factory:* label on GitHub; the label is the shared truth, the database a copy.
 
 import { type FactoryLabel, LABELS } from '../github/labels.ts';
 
-export const STATES = ['backlog', 'triage', 'needs_info', 'ready', 'rejected'] as const;
+export const STATES = ['backlog', 'triage', 'needs_info', 'ready', 'planning', 'plan_review', 'plan_approved', 'rejected'] as const;
 export type WorkflowState = (typeof STATES)[number];
 
 /** Label that represents each state on GitHub (backlog = no state label). */
@@ -12,18 +12,33 @@ export const STATE_LABEL: Readonly<Record<WorkflowState, FactoryLabel | null>> =
   triage: LABELS.triaged,
   needs_info: LABELS.needsInfo,
   ready: LABELS.ready,
+  planning: LABELS.planning,
+  plan_review: LABELS.planReview,
+  plan_approved: LABELS.planApproved,
   rejected: LABELS.rejected,
 };
+
+/** States in which a plan exists or is being written (plan 005). */
+export const PLAN_STATES: readonly WorkflowState[] = ['planning', 'plan_review', 'plan_approved'];
+/** States the triage may (re)visit: never once the issue passed gate 1. */
+export const TRIAGE_STATES: readonly WorkflowState[] = ['backlog', 'triage', 'needs_info'];
 
 /**
  * Allowed transitions. triage = triaged and waiting for gate 1; ready and rejected come only from
  * a human at gate 1 (the callers enforce who); rejected is terminal and never closes the issue.
+ * Plans (plan 005, RQ-1): ready -> planning when a plan starts; planning -> plan_review when its
+ * pull request opens, -> needs_info when the operator must answer, -> ready when it is abandoned;
+ * plan_review -> plan_approved only when the human merges the plan PR (gate 2), -> ready when the
+ * PR is closed without merge. plan_approved is terminal in this stage.
  */
 const TRANSITIONS: Readonly<Record<WorkflowState, readonly WorkflowState[]>> = {
   backlog: ['triage', 'needs_info', 'rejected'],
   triage: ['needs_info', 'ready', 'rejected'],
   needs_info: ['triage', 'rejected'],
-  ready: ['needs_info', 'rejected'],
+  ready: ['needs_info', 'planning', 'rejected'],
+  planning: ['plan_review', 'needs_info', 'ready', 'rejected'],
+  plan_review: ['plan_approved', 'ready', 'rejected'],
+  plan_approved: [],
   rejected: [],
 };
 

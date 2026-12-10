@@ -128,3 +128,67 @@ export function buildOperatorComment(text: string): string {
   if (body.length > 4000) throw new CommentError('the text is too long (4000 characters at most)');
   return `${body}\n\n<!-- factory:operator -->`;
 }
+
+// --- plans (plan 005, RQ-2, RQ-5) ---------------------------------------------------------------
+// Fixed texts with only numbers filled in; the issue title is the one piece of outside text, and
+// it goes through sanitizeLine like any other field.
+
+const PLAN_NOTE = '> [!NOTE]\n> This plan was written with AI by the Factory. Nothing is implemented before a human approves it.';
+
+function positive(n: number, what: string): number {
+  if (!Number.isSafeInteger(n) || n < 1) throw new CommentError(`invalid ${what}`);
+  return n;
+}
+
+/** Title and body of the plan pull request. No closing keyword: merging the plan never closes the issue. */
+export function buildPlanPullRequest(issueNumber: number, issueTitle: string): { title: string; body: string } {
+  const n = positive(issueNumber, 'issue number');
+  const cleanTitle = sanitizeLine(issueTitle, 120).replace(/#/g, '');
+  assertPlain(cleanTitle, new Set());
+  const title = cleanTitle ? `Plan for #${n}: ${cleanTitle}` : `Plan for #${n}`;
+  const body = [
+    PLAN_NOTE,
+    '',
+    `Plan for issue #${n}.`,
+    '',
+    '- **Approve** the plan by merging this pull request (gate 2). The Factory never merges.',
+    '- **Discard** it by closing this pull request without merging; the issue goes back to ready.',
+    '- Comments and review requests on this pull request are read by the Factory.',
+    '',
+    `<!-- factory:plan issue=${n} -->`,
+  ].join('\n');
+  return { title, body };
+}
+
+/** Issue comment when the plan pull request opens. */
+export function buildPlanOpenedComment(prNumber: number): string {
+  const pr = positive(prNumber, 'pull request number');
+  return [
+    PLAN_NOTE,
+    '',
+    `A plan for this issue is waiting for review in #${pr}. Merging it approves the plan; closing it discards the plan.`,
+    '',
+    `<!-- factory:plan pr=${pr} -->`,
+  ].join('\n');
+}
+
+/** Issue comment at gate 2: the plan pull request was merged by a human. */
+export function buildPlanApprovedComment(prNumber: number, mergeCommitSha: string): string {
+  const pr = positive(prNumber, 'pull request number');
+  if (!/^[0-9a-f]{40}$/.test(mergeCommitSha)) throw new CommentError('invalid commit sha');
+  return [
+    `The plan in #${pr} was approved (merged as ${mergeCommitSha.slice(0, 12)}).`,
+    '',
+    `<!-- factory:plan-approved pr=${pr} -->`,
+  ].join('\n');
+}
+
+/** Issue comment when the plan pull request was closed without merging. */
+export function buildPlanClosedComment(prNumber: number): string {
+  const pr = positive(prNumber, 'pull request number');
+  return [
+    `The plan in #${pr} was closed without merging. The issue is back to ready; a new plan can be started.`,
+    '',
+    `<!-- factory:plan-closed pr=${pr} -->`,
+  ].join('\n');
+}

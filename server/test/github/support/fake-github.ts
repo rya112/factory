@@ -4,7 +4,8 @@
 // Any endpoint outside the closed list answers 404. GraphQL understands only the fixed queries of
 // the client (open issues, open PRs, item states, issue blocking), with its own quota like the real API.
 // Issue writes (comments, labels) need a token with issues: write, and the installation must have
-// granted that permission (plan 004, RQ-1).
+// granted that permission (plan 004, RQ-1). Plan writes (plan 005, RQ-2) need contents: write (branch,
+// file) or pull_requests: write (PR); branches, files per branch or commit, and PRs are kept in memory.
 
 import { createHash, generateKeyPairSync, type KeyObject, verify } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -42,6 +43,28 @@ export interface FakeComment {
   created_at?: string;
 }
 
+export interface FakePull {
+  number: number;
+  head: string;
+  base: string;
+  title: string;
+  body: string;
+  state: 'open' | 'closed';
+  merged: boolean;
+  merge_commit_sha: string | null;
+  merged_by?: string;
+  user?: { login: string; type: string };
+  reviews?: { id: number; user?: { login: string; type: string }; state: string; body: string; author_association?: string }[];
+  reviewComments?: {
+    id: number;
+    user?: { login: string; type: string };
+    body: string;
+    path: string;
+    line?: number;
+    author_association?: string;
+  }[];
+}
+
 export interface FakeLabel {
   name: string;
   color?: string;
@@ -67,7 +90,15 @@ export interface FakeRepo {
   labels?: FakeLabel[];
   /** GraphQL fields this API knows (default: both): simulates an API without the feature. */
   blockingFields?: { dependencies: boolean; subIssues: boolean };
+  /** Head commit of each branch (the default branch starts at DEFAULT_HEAD). */
+  branches?: Record<string, string>;
+  /** Files by branch name or commit SHA: path -> content and blob SHA. */
+  files?: Record<string, Record<string, { content: string; sha: string }>>;
+  pulls?: FakePull[];
 }
+
+/** Head of the default branch of every fake repository unless set. */
+export const DEFAULT_HEAD = 'a'.repeat(40);
 
 export interface FakeInstallation {
   id: number;
@@ -75,6 +106,8 @@ export interface FakeInstallation {
   suspended?: boolean;
   /** false = the owner did not accept Issues: write (token requests asking for it fail with 422). */
   issuesWrite?: boolean;
+  /** false = the owner did not accept Contents / Pull requests: write (plan tokens fail with 422). */
+  planWrite?: boolean;
   repos: FakeRepo[];
 }
 
@@ -109,10 +142,37 @@ export interface FakeGitHub {
   /** Forces one response on the first request matching method and path suffix. */
   injectFor(method: string, pathSuffix: string, response: Injected): void;
   repo(owner: string, name: string): FakeRepo;
+  /** A human merges a PR (optionally editing the plan file first); returns the merge commit SHA. */
+  mergePull(owner: string, name: string, number: number, edit?: { path: string; content: string }): string;
+  /** A human closes a PR without merging. */
+  closePull(owner: string, name: string, number: number): void;
   close(): Promise<void>;
 }
 
 const PER_PAGE_MAX = 100;
+
+let shaSeq = 0;
+/** A new fake SHA (40 hex). */
+export function fakeSha(seed = ''): string {
+  return createHash('sha1').update(`${seed}:${++shaSeq}`).digest('hex');
+}
+
+function pullJson(base: string, r: FakeRepo, p: FakePull) {
+  return {
+    number: p.number,
+    state: p.state,
+    merged: p.merged,
+    merged_at: p.merged ? new Date().toISOString() : null,
+    merge_commit_sha: p.merge_commit_sha,
+    html_url: `${base}/${r.owner}/${r.name}/pull/${p.number}`,
+    head: { ref: p.head, sha: r.branches?.[p.head] ?? DEFAULT_HEAD },
+    base: { ref: p.base },
+    user: p.user ?? { login: 'factory-test[bot]', type: 'Bot' },
+    merged_by: p.merged ? { login: p.merged_by ?? 'alice', type: 'User' } : null,
+    title: p.title,
+    body: p.body,
+  };
+}
 
 let keys: { privateKey: KeyObject; publicKey: KeyObject } | undefined;
 /** One RSA key pair per process (generation is slow). */
@@ -280,6 +340,9 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
       const permissions = reqBody.permissions ?? {};
       const repositories: string[] | undefined = reqBody.repositories;
       tokenRequests.push({ installationId: id, permissions, ...(repositories ? { repositories } : {}) });
+      if ((permissions.contents === 'write' || permissions.pull_requests === 'write') && target.planWrite === false) {
+        return send(422, { message: 'The permissions requested are not granted to this installation.' });
+      }
       if (permissions.issues === 'write' && target.issuesWrite === false) {
         return send(422, { message: 'The permissions requested are not granted to this installation.' });
       }
@@ -294,6 +357,9 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
     const inst = installations.find((i) => i.id === tokenInfo?.installationId);
     if (!inst || !tokenInfo) return send(401, { message: 'Bad credentials' });
     const canWriteIssues = tokenInfo.permissions.issues === 'write';
+    const canWriteContents = tokenInfo.permissions.contents === 'write';
+    const canWritePulls = tokenInfo.permissions.pull_requests === 'write';
+    const forbidden = () => send(403, { message: 'Resource not accessible by integration' });
 
     if (path === '/installation/repositories' && req.method === 'GET') {
       const { slice, headers } = paginate(inst.repos.map(repoJson));
@@ -380,10 +446,76 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
     if (rm && req.method !== 'GET') {
       const found = findRepo(decodeURIComponent(rm[1] as string), decodeURIComponent(rm[2] as string));
       if (!found || found.inst.id !== inst.id) return send(404, { message: 'Not Found' });
-      if (!canWriteIssues) return send(403, { message: 'Resource not accessible by integration' });
       const r = found.r;
       const rest = rm[3] ?? '';
       const body = (parsedBody ?? {}) as Record<string, unknown>;
+      // --- plan writes (contents / pull requests) ---
+      if (rest === '/git/refs' && req.method === 'POST') {
+        if (!canWriteContents) return forbidden();
+        const ref = String(body.ref);
+        const name = ref.replace(/^refs\/heads\//, '');
+        r.branches ??= {};
+        if (name in r.branches || name === (r.default_branch ?? 'main')) {
+          return send(422, { message: 'Reference already exists', errors: [{ code: 'already_exists' }] });
+        }
+        r.branches[name] = String(body.sha);
+        r.files ??= {};
+        r.files[name] = { ...(r.files[r.default_branch ?? 'main'] ?? {}) };
+        return send(201, { ref, object: { sha: body.sha } });
+      }
+      const cm = /^\/contents\/(.+)$/.exec(rest);
+      if (cm && req.method === 'PUT') {
+        if (!canWriteContents) return forbidden();
+        const filePath = decodeURIComponent(cm[1] as string);
+        const branchName = String(body.branch);
+        if (!r.branches?.[branchName]) return send(404, { message: 'Branch not found' });
+        r.files ??= {};
+        r.files[branchName] ??= {};
+        const files = r.files[branchName];
+        const existing = files[filePath];
+        if (existing && body.sha !== existing.sha) return send(409, { message: `${filePath} does not match ${body.sha}` });
+        if (!existing && body.sha !== undefined) return send(422, { message: 'sha given for a new file' });
+        const content = Buffer.from(String(body.content), 'base64').toString('utf8');
+        const blob = createHash('sha1').update(`blob:${content}`).digest('hex');
+        files[filePath] = { content, sha: blob };
+        const commit = fakeSha('commit');
+        r.branches[branchName] = commit;
+        return send(existing ? 200 : 201, { content: { path: filePath, sha: blob }, commit: { sha: commit, message: body.message } });
+      }
+      if (rest === '/pulls' && req.method === 'POST') {
+        if (!canWritePulls) return forbidden();
+        const head = String(body.head);
+        if (!r.branches?.[head]) return send(422, { message: 'Validation Failed', errors: [{ code: 'invalid', field: 'head' }] });
+        r.pulls ??= [];
+        if (r.pulls.some((p) => p.head === head && p.state === 'open')) {
+          return send(422, { message: 'A pull request already exists', errors: [{ code: 'custom' }] });
+        }
+        r.issues ??= [];
+        const number = Math.max(0, ...r.issues.map((i) => i.number)) + 1;
+        const now = new Date().toISOString();
+        r.issues.push({
+          number,
+          title: String(body.title),
+          body: String(body.body),
+          pull_request: true,
+          updated_at: now,
+          created_at: now,
+          user: { login: 'factory-test[bot]', type: 'Bot' },
+        });
+        const pull: FakePull = {
+          number,
+          head,
+          base: String(body.base),
+          title: String(body.title),
+          body: String(body.body),
+          state: 'open',
+          merged: false,
+          merge_commit_sha: null,
+        };
+        r.pulls.push(pull);
+        return send(201, pullJson(base, r, pull));
+      }
+      if (!canWriteIssues) return forbidden();
       const touch = (i: FakeIssue) => {
         i.updated_at = new Date().toISOString();
       };
@@ -444,7 +576,53 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
       const rest = rm[3] ?? '';
       const branch = r.default_branch ?? 'main';
       if (rest === '') return send(200, repoJson(r));
-      if (rest === `/branches/${branch}`) return send(200, { name: branch, protected: r.protectedBranch ?? false });
+      if (rest === `/branches/${branch}`)
+        return send(200, { name: branch, protected: r.protectedBranch ?? false, commit: { sha: r.branches?.[branch] ?? DEFAULT_HEAD } });
+      const bm = /^\/branches\/(.+)$/.exec(rest);
+      if (bm) {
+        const name = decodeURIComponent(bm[1] as string);
+        const sha = r.branches?.[name];
+        if (!sha) return send(404, { message: 'Branch not found' });
+        return send(200, { name, protected: false, commit: { sha } });
+      }
+      const cm = /^\/contents\/(.+)$/.exec(rest);
+      if (cm) {
+        const ref = query.ref ?? branch;
+        const f = r.files?.[ref]?.[decodeURIComponent(cm[1] as string)];
+        if (!f) return send(404, { message: 'Not Found' });
+        return send(200, { type: 'file', encoding: 'base64', sha: f.sha, content: Buffer.from(f.content).toString('base64') });
+      }
+      const pm = /^\/pulls\/(\d+)(\/reviews|\/comments)?$/.exec(rest);
+      if (pm) {
+        const pull = (r.pulls ?? []).find((p) => p.number === Number(pm[1]));
+        if (!pull) return send(404, { message: 'Not Found' });
+        if (!pm[2]) return send(200, pullJson(base, r, pull));
+        const at = '2026-12-01T00:00:00Z';
+        const head = r.branches?.[pull.head] ?? DEFAULT_HEAD;
+        const list =
+          pm[2] === '/reviews'
+            ? (pull.reviews ?? []).map((x) => ({
+                id: x.id,
+                user: x.user ?? { login: 'alice', type: 'User' },
+                state: x.state,
+                body: x.body,
+                submitted_at: at,
+                commit_id: head,
+                author_association: x.author_association ?? 'OWNER',
+              }))
+            : (pull.reviewComments ?? []).map((x) => ({
+                id: x.id,
+                user: x.user ?? { login: 'alice', type: 'User' },
+                body: x.body,
+                path: x.path,
+                line: x.line ?? null,
+                created_at: at,
+                commit_id: head,
+                author_association: x.author_association ?? 'OWNER',
+              }));
+        const { slice, headers } = paginate<unknown>(list);
+        return send(200, slice, headers);
+      }
       if (rest === `/rules/branches/${branch}` && r.rulesUnavailable)
         return send(403, { message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.' });
       if (rest === `/rules/branches/${branch}`)
@@ -495,6 +673,33 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
       const f = findRepo(owner, name);
       if (!f) throw new Error(`fake: no repo ${owner}/${name}`);
       return f.r;
+    },
+    mergePull(owner, name, number, edit) {
+      const r = findRepo(owner, name)?.r;
+      const pull = r?.pulls?.find((p) => p.number === number);
+      if (!r || !pull || pull.state !== 'open') throw new Error(`fake: no open PR ${number}`);
+      const files = { ...(r.files?.[pull.head] ?? {}) };
+      if (edit) files[edit.path] = { content: edit.content, sha: createHash('sha1').update(`blob:${edit.content}`).digest('hex') };
+      const merge = fakeSha('merge');
+      r.files ??= {};
+      r.files[merge] = files;
+      r.files[pull.base] = { ...files };
+      r.branches ??= {};
+      r.branches[pull.base] = merge;
+      pull.state = 'closed';
+      pull.merged = true;
+      pull.merge_commit_sha = merge;
+      const i = r.issues?.find((x) => x.number === number);
+      if (i) Object.assign(i, { state: 'closed', merged: true, updated_at: new Date().toISOString(), closed_at: new Date().toISOString() });
+      return merge;
+    },
+    closePull(owner, name, number) {
+      const r = findRepo(owner, name)?.r;
+      const pull = r?.pulls?.find((p) => p.number === number);
+      if (!r || !pull) throw new Error(`fake: no PR ${number}`);
+      pull.state = 'closed';
+      const i = r.issues?.find((x) => x.number === number);
+      if (i) Object.assign(i, { state: 'closed', updated_at: new Date().toISOString(), closed_at: new Date().toISOString() });
     },
     close: () =>
       new Promise((resolve) => {

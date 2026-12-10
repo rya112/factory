@@ -22,6 +22,16 @@ export const ISSUES_WRITE_PERMISSIONS = {
 } as const;
 
 /** Token handed to git for the read-only checkout (plan 004, RQ-6). */
+/**
+ * Writing a plan (plan 005, RQ-2, D-1): a branch factory/plan-*, the plan file on it and the pull
+ * request. Requested only by the plan operations, always restricted to the one repository.
+ */
+export const PLAN_WRITE_PERMISSIONS = {
+  metadata: 'read',
+  contents: 'write',
+  pull_requests: 'write',
+} as const;
+
 export const CONTENTS_READ_PERMISSIONS = {
   metadata: 'read',
   contents: 'read',
