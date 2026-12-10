@@ -81,6 +81,7 @@ export const OPERATIONS = {
   getPullRequest: { method: 'GET', path: '/repos/{owner}/{repo}/pulls/{pull_number}', auth: 'installation' },
   listPullRequestReviews: { method: 'GET', path: '/repos/{owner}/{repo}/pulls/{pull_number}/reviews', auth: 'installation' },
   listReviewComments: { method: 'GET', path: '/repos/{owner}/{repo}/pulls/{pull_number}/comments', auth: 'installation' },
+  listPullRequestFiles: { method: 'GET', path: '/repos/{owner}/{repo}/pulls/{pull_number}/files', auth: 'installation' },
   // ...and the only writes of code-hosting content: a plan branch, the plan file on it, the PR.
   createBranchRef: { method: 'POST', path: '/repos/{owner}/{repo}/git/refs', auth: 'installation', write: 'plan' },
   putFileContents: { method: 'PUT', path: '/repos/{owner}/{repo}/contents/{plan_path}', auth: 'installation', write: 'plan' },
@@ -109,6 +110,14 @@ export interface Installation {
   id: number;
   account: { login: string; type: string } | null;
   suspended_at: string | null;
+  /** Permissions the owner granted to this installation. */
+  permissions?: Record<string, string>;
+}
+
+export interface PullRequestFile {
+  filename: string;
+  status: string;
+  previous_filename?: string;
 }
 
 export interface Repository {
@@ -512,6 +521,16 @@ export class GitHubClient {
       'listReviewComments',
       { installationId, params: { owner, repo, pull_number: number } },
       (d) => d as ReviewComment[],
+      MAX_LIST_PAGES,
+    );
+  }
+
+  /** Files changed by a pull request (GitHub lists at most 3000). */
+  async listPullRequestFiles(installationId: number, owner: string, repo: string, number: number): Promise<PullRequestFile[]> {
+    return this.#paginate<PullRequestFile>(
+      'listPullRequestFiles',
+      { installationId, params: { owner, repo, pull_number: number } },
+      (d) => d as PullRequestFile[],
       MAX_LIST_PAGES,
     );
   }

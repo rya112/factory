@@ -53,6 +53,8 @@ export interface FakePull {
   merged: boolean;
   merge_commit_sha: string | null;
   merged_by?: string;
+  /** Files of the base branch when the PR was opened (to list the files the PR changes). */
+  baseFiles?: Record<string, { content: string; sha: string }>;
   user?: { login: string; type: string };
   reviews?: { id: number; user?: { login: string; type: string }; state: string; body: string; author_association?: string }[];
   reviewComments?: {
@@ -143,7 +145,7 @@ export interface FakeGitHub {
   injectFor(method: string, pathSuffix: string, response: Injected): void;
   repo(owner: string, name: string): FakeRepo;
   /** A human merges a PR (optionally editing the plan file first); returns the merge commit SHA. */
-  mergePull(owner: string, name: string, number: number, edit?: { path: string; content: string }): string;
+  mergePull(owner: string, name: string, number: number, edit?: { path: string; content: string }, by?: string): string;
   /** A human closes a PR without merging. */
   closePull(owner: string, name: string, number: number): void;
   close(): Promise<void>;
@@ -511,6 +513,7 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
           state: 'open',
           merged: false,
           merge_commit_sha: null,
+          baseFiles: { ...(r.files?.[String(body.base)] ?? {}) },
         };
         r.pulls.push(pull);
         return send(201, pullJson(base, r, pull));
@@ -592,11 +595,25 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
         if (!f) return send(404, { message: 'Not Found' });
         return send(200, { type: 'file', encoding: 'base64', sha: f.sha, content: Buffer.from(f.content).toString('base64') });
       }
-      const pm = /^\/pulls\/(\d+)(\/reviews|\/comments)?$/.exec(rest);
+      const pm = /^\/pulls\/(\d+)(\/reviews|\/comments|\/files)?$/.exec(rest);
       if (pm) {
         const pull = (r.pulls ?? []).find((p) => p.number === Number(pm[1]));
         if (!pull) return send(404, { message: 'Not Found' });
         if (!pm[2]) return send(200, pullJson(base, r, pull));
+        if (pm[2] === '/files') {
+          const before = pull.baseFiles ?? {};
+          const now = r.files?.[pull.head] ?? {};
+          const changed = [
+            ...Object.entries(now)
+              .filter(([f, v]) => before[f]?.sha !== v.sha)
+              .map(([f]) => ({ filename: f, status: f in before ? 'modified' : 'added' })),
+            ...Object.keys(before)
+              .filter((f) => !(f in now))
+              .map((f) => ({ filename: f, status: 'removed' })),
+          ];
+          const { slice, headers } = paginate<unknown>(changed);
+          return send(200, slice, headers);
+        }
         const at = '2026-12-01T00:00:00Z';
         const head = r.branches?.[pull.head] ?? DEFAULT_HEAD;
         const list =
@@ -674,12 +691,20 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
       if (!f) throw new Error(`fake: no repo ${owner}/${name}`);
       return f.r;
     },
-    mergePull(owner, name, number, edit) {
+    mergePull(owner, name, number, edit, by) {
       const r = findRepo(owner, name)?.r;
       const pull = r?.pulls?.find((p) => p.number === number);
       if (!r || !pull || pull.state !== 'open') throw new Error(`fake: no open PR ${number}`);
-      const files = { ...(r.files?.[pull.head] ?? {}) };
-      if (edit) files[edit.path] = { content: edit.content, sha: createHash('sha1').update(`blob:${edit.content}`).digest('hex') };
+      r.files ??= {};
+      // An edit in the PR is a commit on the head branch.
+      if (edit) {
+        r.files[pull.head] = { ...(r.files[pull.head] ?? {}) };
+        (r.files[pull.head] as Record<string, { content: string; sha: string }>)[edit.path] = {
+          content: edit.content,
+          sha: createHash('sha1').update(`blob:${edit.content}`).digest('hex'),
+        };
+      }
+      const files = { ...(r.files[pull.head] ?? {}) };
       const merge = fakeSha('merge');
       r.files ??= {};
       r.files[merge] = files;
@@ -689,6 +714,7 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
       pull.state = 'closed';
       pull.merged = true;
       pull.merge_commit_sha = merge;
+      if (by) pull.merged_by = by;
       const i = r.issues?.find((x) => x.number === number);
       if (i) Object.assign(i, { state: 'closed', merged: true, updated_at: new Date().toISOString(), closed_at: new Date().toISOString() });
       return merge;

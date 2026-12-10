@@ -8,6 +8,7 @@
 //   npm run issues -- unmark-sensitive owner/name#N
 //   npm run issues -- prioritize owner/name [--confirm]
 //   npm run issues -- queue owner/name
+//   npm run issues -- plan-approve owner/name#N
 // In Docker: docker compose run --rm worker node server/src/cli/issues.ts <command>
 
 import { loadAgentConfig } from '../agent/config.ts';
@@ -19,6 +20,7 @@ import { GitHubClient } from '../github/client.ts';
 import { loadGitHubConfig } from '../github/config.ts';
 import { findRepository, RepositoryError, type RepositoryRow } from '../github/repos.ts';
 import { askForInfo, markReady, reject, unmarkSensitive } from '../workflow/gate.ts';
+import { confirmPlanGate } from '../workflow/plan-gate.ts';
 import { CRITERIA, latestQueue, type PrioritizeResult, prioritizeRepository, type RankedIssue } from '../workflow/priority.ts';
 import type { TransitionResult } from '../workflow/transition.ts';
 import { backlogIssues, type TriageDeps, type TriageResult, triageIssue } from '../workflow/triage.ts';
@@ -30,7 +32,8 @@ const USAGE = `usage: issues list <owner/name>
        issues ready | reject | unmark-sensitive <owner/name#N>
        issues needs-info <owner/name#N> "<text>"
        issues prioritize <owner/name> [--confirm]
-       issues queue <owner/name>`;
+       issues queue <owner/name>
+       issues plan-approve <owner/name#N>`;
 
 /** Most issues one triage-backlog call may triage (each one is a paid AI run). */
 export const MAX_BACKLOG_LIMIT = 50;
@@ -196,6 +199,13 @@ export async function runIssuesCli(deps: CliDeps, args: string[]): Promise<void>
       }
       print(`run ${q.run.id} (${q.run.mode}) at ${q.run.started_at.toISOString()}, blocking from ${q.run.blocking_source}`);
       for (const i of q.rows) for (const l of describeRanked(i)) print(l);
+      return;
+    }
+    case 'plan-approve': {
+      // Gate 2 by the operator: a plan PR merged by someone else, or one the gate stopped retrying.
+      const { repo, number } = parseIssueRef(target);
+      const o = await confirmPlanGate(pool, client, await repoOf(repo), number);
+      print(`#${number} (PR #${o.pr}): ${o.result}${'reason' in o ? ` (${printable(o.reason, 300)})` : ''}`);
       return;
     }
     default:

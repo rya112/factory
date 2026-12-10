@@ -171,6 +171,7 @@ describe('GitHub client', () => {
         'listIssueComments',
         'listIssues',
         'listOpenItems',
+        'listPullRequestFiles',
         'listPullRequestReviews',
         'listRepoLabels',
         'listReviewComments',
