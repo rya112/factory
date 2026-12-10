@@ -1,15 +1,21 @@
 // The only GitHub API client of the Factory (plan 003, RQ-3, D-1). It exposes a CLOSED list of
 // operations, each with a fixed method and path; there is no generic request function. Besides
-// the token exchange and GraphQL (POSTs that only read), the only writes are comments and
-// factory:* labels on issues (plan 004, RQ-1), marked `write` and sent with a token restricted to
-// issues: write + metadata: read. Nothing closes, edits or deletes an issue, and nothing touches
-// code or branches. GraphQL only sends the fixed read queries of GRAPHQL_QUERIES (no mutation).
-// A test walks OPERATIONS and fails on any other write.
+// the token exchange and GraphQL (POSTs that only read), the writes are:
+//   - comments and factory:* labels on issues (plan 004, RQ-1): `write: 'issues'`, token with
+//     issues: write + metadata: read;
+//   - a plan (plan 005, RQ-2): a branch factory/plan-<N>-<slug>, the file docs/plans/<N>-<slug>.md
+//     on it, and a pull request from it: `write: 'plan'`, token with contents: write +
+//     pull_requests: write + metadata: read. Branch and path are validated here, before any request.
+// Every write token is restricted to the repository written. Nothing closes, edits or deletes an
+// issue, nothing merges, deletes a branch or writes to any branch outside factory/plan-*.
+// GraphQL only sends the fixed read queries of GRAPHQL_QUERIES (no mutation). A test walks
+// OPERATIONS and fails on any other write.
 
 import {
   appJwt,
   CONTENTS_READ_PERMISSIONS,
   ISSUES_WRITE_PERMISSIONS,
+  PLAN_WRITE_PERMISSIONS,
   READ_ONLY_PERMISSIONS,
   TokenCache,
   type TokenPermissions,
@@ -26,6 +32,13 @@ type Auth = 'app' | 'installation';
 
 /** Labels the Factory may add, remove or create: only its own prefix (plan 004, RQ-1). */
 export const FACTORY_LABEL = /^factory:[a-z0-9-]{1,40}$/;
+/** The only branches the Factory writes: factory/plan-<issue>-<slug> (plan 005, RQ-2). */
+export const PLAN_BRANCH = /^factory\/plan-[1-9]\d{0,9}-[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/;
+/** The only files the Factory writes, and only on a plan branch. */
+export const PLAN_PATH = /^docs\/plans\/[1-9]\d{0,9}-[a-z0-9][a-z0-9-]{1,38}[a-z0-9]\.md$/;
+/** Largest plan document the Factory commits. */
+export const MAX_PLAN_BYTES = 200_000;
+const COMMIT_SHA = /^[0-9a-f]{40}$/;
 /** GitHub refuses longer comments. */
 export const MAX_COMMENT_LENGTH = 65_536;
 /** No request waits longer than this for GitHub (rate-limit waits are separate and bounded). */
@@ -53,17 +66,26 @@ export const OPERATIONS = {
     method: 'POST',
     path: '/repos/{owner}/{repo}/issues/{issue_number}/comments',
     auth: 'installation',
-    write: true,
+    write: 'issues',
   },
-  addIssueLabels: { method: 'POST', path: '/repos/{owner}/{repo}/issues/{issue_number}/labels', auth: 'installation', write: true },
+  addIssueLabels: { method: 'POST', path: '/repos/{owner}/{repo}/issues/{issue_number}/labels', auth: 'installation', write: 'issues' },
   removeIssueLabel: {
     method: 'DELETE',
     path: '/repos/{owner}/{repo}/issues/{issue_number}/labels/{label}',
     auth: 'installation',
-    write: true,
+    write: 'issues',
   },
-  createLabel: { method: 'POST', path: '/repos/{owner}/{repo}/labels', auth: 'installation', write: true },
-} as const satisfies Record<string, { method: 'GET' | 'POST' | 'DELETE'; path: string; auth: Auth; write?: true }>;
+  createLabel: { method: 'POST', path: '/repos/{owner}/{repo}/labels', auth: 'installation', write: 'issues' },
+  // Plans (plan 005, RQ-2): reads of the plan file and of the pull request and its reviews...
+  getFileContents: { method: 'GET', path: '/repos/{owner}/{repo}/contents/{plan_path}', auth: 'installation' },
+  getPullRequest: { method: 'GET', path: '/repos/{owner}/{repo}/pulls/{pull_number}', auth: 'installation' },
+  listPullRequestReviews: { method: 'GET', path: '/repos/{owner}/{repo}/pulls/{pull_number}/reviews', auth: 'installation' },
+  listReviewComments: { method: 'GET', path: '/repos/{owner}/{repo}/pulls/{pull_number}/comments', auth: 'installation' },
+  // ...and the only writes of code-hosting content: a plan branch, the plan file on it, the PR.
+  createBranchRef: { method: 'POST', path: '/repos/{owner}/{repo}/git/refs', auth: 'installation', write: 'plan' },
+  putFileContents: { method: 'PUT', path: '/repos/{owner}/{repo}/contents/{plan_path}', auth: 'installation', write: 'plan' },
+  createPullRequest: { method: 'POST', path: '/repos/{owner}/{repo}/pulls', auth: 'installation', write: 'plan' },
+} as const satisfies Record<string, { method: 'GET' | 'POST' | 'PUT' | 'DELETE'; path: string; auth: Auth; write?: 'issues' | 'plan' }>;
 
 export type OperationName = keyof typeof OPERATIONS;
 
@@ -104,6 +126,47 @@ export interface Repository {
 export interface Branch {
   name: string;
   protected: boolean;
+  commit?: { sha: string };
+}
+
+export interface PullRequest {
+  number: number;
+  state: 'open' | 'closed';
+  merged: boolean;
+  merged_at: string | null;
+  merge_commit_sha: string | null;
+  html_url: string;
+  head: { ref: string; sha: string };
+  base: { ref: string };
+  user: { login: string; type: string } | null;
+  merged_by: { login: string; type: string } | null;
+}
+
+export interface PullRequestReview {
+  id: number;
+  user: { login: string; type: string } | null;
+  state: string;
+  body: string | null;
+  submitted_at: string | null;
+  commit_id: string | null;
+  author_association: string;
+}
+
+export interface ReviewComment {
+  id: number;
+  user: { login: string; type: string } | null;
+  body: string;
+  path: string;
+  line: number | null;
+  created_at: string;
+  commit_id: string;
+  author_association: string;
+}
+
+export interface FileContents {
+  /** Blob SHA of the file, needed to update it. */
+  sha: string;
+  content: string;
 }
 
 export interface BranchRule {
@@ -234,7 +297,10 @@ function validParam(name: string, s: string): boolean {
     case 'installation_id':
       return /^\d+$/.test(s);
     case 'issue_number':
+    case 'pull_number':
       return ISSUE_NUMBER.test(s);
+    case 'plan_path':
+      return PLAN_PATH.test(s);
     case 'label':
       return FACTORY_LABEL.test(s);
     default:
@@ -267,6 +333,10 @@ interface CallOptions {
   body?: unknown;
   installationId?: number;
   etag?: string;
+}
+
+function assertPlanBranch(branch: string): void {
+  if (!PLAN_BRANCH.test(branch)) throw new Error('only factory/plan-<issue>-<slug> branches can be written');
 }
 
 function assertFactoryLabels(labels: readonly string[]): void {
@@ -405,6 +475,103 @@ export class GitHubClient {
    */
   async contentsReadToken(installationId: number, repo: string): Promise<string> {
     return this.#installationToken(installationId, CONTENTS_READ_PERMISSIONS, repo);
+  }
+
+  // --- plans (plan 005, RQ-2) ---
+
+  /** A plan file on a branch or commit; null when it does not exist there. */
+  async getFileContents(installationId: number, owner: string, repo: string, path: string, ref: string): Promise<FileContents | null> {
+    if (!(BRANCH.test(ref) && !ref.includes('..')) && !COMMIT_SHA.test(ref)) throw new Error('invalid ref');
+    try {
+      const r = await this.#call('getFileContents', { installationId, params: { owner, repo, plan_path: path }, query: { ref } });
+      const d = r.data as { type: string; sha: string; content?: string; encoding?: string };
+      if (d.type !== 'file' || d.encoding !== 'base64' || d.content === undefined)
+        throw new GitHubError('getFileContents', r.status, 'not a file');
+      return { sha: d.sha, content: Buffer.from(d.content, 'base64').toString('utf8') };
+    } catch (e) {
+      if (e instanceof GitHubError && e.operation === 'getFileContents' && e.status === 404) return null;
+      throw e;
+    }
+  }
+
+  async getPullRequest(installationId: number, owner: string, repo: string, number: number): Promise<PullRequest> {
+    return (await this.#call('getPullRequest', { installationId, params: { owner, repo, pull_number: number } })).data as PullRequest;
+  }
+
+  async listPullRequestReviews(installationId: number, owner: string, repo: string, number: number): Promise<PullRequestReview[]> {
+    return this.#paginate<PullRequestReview>(
+      'listPullRequestReviews',
+      { installationId, params: { owner, repo, pull_number: number } },
+      (d) => d as PullRequestReview[],
+      MAX_LIST_PAGES,
+    );
+  }
+
+  async listReviewComments(installationId: number, owner: string, repo: string, number: number): Promise<ReviewComment[]> {
+    return this.#paginate<ReviewComment>(
+      'listReviewComments',
+      { installationId, params: { owner, repo, pull_number: number } },
+      (d) => d as ReviewComment[],
+      MAX_LIST_PAGES,
+    );
+  }
+
+  /** Creates a plan branch at a commit. Only factory/plan-* names; never any other branch. */
+  async createBranchRef(installationId: number, owner: string, repo: string, branch: string, sha: string): Promise<void> {
+    assertPlanBranch(branch);
+    if (!COMMIT_SHA.test(sha)) throw new Error('invalid commit sha');
+    await this.#call('createBranchRef', { installationId, params: { owner, repo }, body: { ref: `refs/heads/${branch}`, sha } });
+  }
+
+  /**
+   * Creates or updates the plan file on a plan branch (one commit). `sha` is the blob being
+   * replaced: GitHub refuses the update if the file changed meanwhile (409), so a human edit is
+   * never overwritten.
+   */
+  async putFileContents(
+    installationId: number,
+    owner: string,
+    repo: string,
+    f: { path: string; branch: string; content: string; message: string; sha?: string },
+  ): Promise<{ blobSha: string; commitSha: string }> {
+    assertPlanBranch(f.branch);
+    if (!PLAN_PATH.test(f.path)) throw new Error('only docs/plans/<issue>-<slug>.md can be written');
+    if (Buffer.byteLength(f.content) > MAX_PLAN_BYTES || f.content.trim() === '') throw new Error('plan must have 1 byte to 200 KB');
+    if (!/^[\x20-\x7e]{1,200}$/.test(f.message)) throw new Error('commit message must be one printable ASCII line');
+    if (f.sha !== undefined && !/^[0-9a-f]{40}$/.test(f.sha)) throw new Error('invalid blob sha');
+    const r = await this.#call('putFileContents', {
+      installationId,
+      params: { owner, repo, plan_path: f.path },
+      body: {
+        message: f.message,
+        content: Buffer.from(f.content, 'utf8').toString('base64'),
+        branch: f.branch,
+        ...(f.sha ? { sha: f.sha } : {}),
+      },
+    });
+    const d = r.data as { content: { sha: string }; commit: { sha: string } };
+    return { blobSha: d.content.sha, commitSha: d.commit.sha };
+  }
+
+  /** Opens the plan pull request: head is a plan branch, base the default branch (never draft, never merged here). */
+  async createPullRequest(
+    installationId: number,
+    owner: string,
+    repo: string,
+    pr: { head: string; base: string; title: string; body: string },
+  ): Promise<{ number: number; html_url: string }> {
+    assertPlanBranch(pr.head);
+    if (!BRANCH.test(pr.base) || pr.base.includes('..') || pr.base.startsWith('factory/')) throw new Error('invalid base branch');
+    if (pr.title.trim() === '' || pr.title.length > 256 || /[\r\n]/.test(pr.title))
+      throw new Error('title must be one line of 1 to 256 characters');
+    if (pr.body.trim() === '' || pr.body.length > MAX_COMMENT_LENGTH) throw new Error('body must have 1 to 65536 characters');
+    const r = await this.#call('createPullRequest', {
+      installationId,
+      params: { owner, repo },
+      body: { head: pr.head, base: pr.base, title: pr.title, body: pr.body, maintainer_can_modify: false },
+    });
+    const d = r.data as { number: number; html_url: string };
+    return { number: d.number, html_url: d.html_url };
   }
 
   /** Numbers and updatedAt of every open issue or PR (GraphQL, 100 per page). */
@@ -548,8 +715,9 @@ export class GitHubClient {
     const url = new URL(this.#base + fill(def.path, o.params ?? {}));
     for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
 
-    const write = 'write' in def && def.write;
-    const permissions: TokenPermissions = write ? ISSUES_WRITE_PERMISSIONS : READ_ONLY_PERMISSIONS;
+    const write = 'write' in def ? def.write : undefined;
+    const permissions: TokenPermissions =
+      write === 'plan' ? PLAN_WRITE_PERMISSIONS : write === 'issues' ? ISSUES_WRITE_PERMISSIONS : READ_ONLY_PERMISSIONS;
     // Write tokens can reach only the repository being written (installation tokens otherwise cover every repository).
     const tokenRepo = write ? String(o.params?.repo ?? '') : undefined;
     if (write && !tokenRepo) throw new Error(`${op} needs a repository`);

@@ -21,7 +21,20 @@ import { type GitHubClient, GitHubError, type Issue } from '../github/client.ts'
 import { LABELS } from '../github/labels.ts';
 import type { RepositoryRow } from '../github/repos.ts';
 import { labelNames, upsertIssue } from '../github/sync.ts';
-import { BAND_LABEL, BANDS, type Band, bandLabelsOf, canTransition, STATE_LABEL, stateFromLabels, type WorkflowState } from './states.ts';
+import {
+  BAND_LABEL,
+  BANDS,
+  type Band,
+  bandLabelsOf,
+  canTransition,
+  PLAN_STATES,
+  STATE_LABEL,
+  stateFromLabels,
+  type WorkflowState,
+} from './states.ts';
+
+/** Pre-gate states a label set by anyone on GitHub may move the issue to (never a gate decision). */
+const ADOPTABLE: readonly (WorkflowState | 'conflict')[] = ['backlog', 'triage', 'needs_info'];
 
 export class WorkflowError extends Error {
   constructor(message: string) {
@@ -144,9 +157,13 @@ export async function transition(pool: Pool, client: GitHubClient, req: Transiti
       if (onGitHub === 'conflict') return await cancel('labels_conflict', 'conflict', { labels });
       if (onGitHub !== from) {
         // GitHub wins, except where a label would stand in for a human decision: anyone with triage
-        // permission can add factory:ready, so it never counts as gate 1, and rejected stays terminal.
-        // Those divergences are only recorded, for the operator to resolve.
-        const adopt = onGitHub !== 'ready' && current !== 'rejected';
+        // permission can add factory:ready (gate 1) or factory:planning / plan-review / plan-approved
+        // (gate 2 is only the merge of the plan PR), so those are never adopted (plan 005, RQ-6).
+        // rejected only stops work, so it is followed from any state; the pre-gate states are not
+        // followed once the issue has a plan. rejected stays terminal. Other divergences are only
+        // recorded, for the operator to resolve.
+        const adopt =
+          current !== 'rejected' && (onGitHub === 'rejected' || (ADOPTABLE.includes(onGitHub) && !PLAN_STATES.includes(current)));
         if (adopt) await setState(c, repo.id, number, onGitHub);
         return await cancel('labels_changed', adopt ? onGitHub : current, { labels, onGitHub, adopted: adopt });
       }
@@ -225,7 +242,7 @@ export async function transition(pool: Pool, client: GitHubClient, req: Transiti
 }
 
 /** The Factory writes only to repositories the operator enabled and the App can still reach. */
-async function assertWritable(pool: Pool, repo: RepositoryRow, number: number): Promise<string> {
+export async function assertWritable(pool: Pool, repo: RepositoryRow, number: number): Promise<string> {
   if (!Number.isSafeInteger(number) || number < 1) throw new WorkflowError('invalid issue number');
   const full = `${repo.owner}/${repo.name}`;
   const fresh = await pool.query<{ ok: boolean }>('SELECT enabled AND accessible AND NOT archived AS ok FROM repositories WHERE id = $1', [

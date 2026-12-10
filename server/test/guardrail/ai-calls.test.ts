@@ -9,6 +9,7 @@ import { join, relative, sep } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { isTaskId } from '../../src/agent/catalog/index.ts';
+import { OPERATIONS } from '../../src/github/client.ts';
 
 const REPO = fileURLToPath(new URL('../../../', import.meta.url));
 const SCANNED_ROOTS = ['server/src', 'web/src'];
@@ -156,22 +157,35 @@ describe('plan 004: git is the only other channel to GitHub, and it lives in git
     assert.deepEqual(tokenUsers, []);
   });
 
-  test('#14: issue writes only through the safe transition; labels created only by labels.ts', () => {
-    const TRANSITION = `server${sep}src${sep}workflow${sep}transition.ts`;
-    const LABELS_FILE = `server${sep}src${sep}github${sep}labels.ts`;
+  test('#14 / plan 005 RQ-7: each GitHub write operation is called only from its one module', () => {
     const CLIENT = `server${sep}src${sep}github${sep}client.ts`;
+    const file = (p: string) => p.split('/').join(sep);
+    // Write operation -> the only file allowed to call it.
+    const OWNER: Record<string, string> = {
+      createIssueComment: file('server/src/workflow/transition.ts'),
+      addIssueLabels: file('server/src/workflow/transition.ts'),
+      removeIssueLabel: file('server/src/workflow/transition.ts'),
+      createLabel: file('server/src/github/labels.ts'),
+      createBranchRef: file('server/src/workflow/plan-publish.ts'),
+      putFileContents: file('server/src/workflow/plan-publish.ts'),
+      createPullRequest: file('server/src/workflow/plan-publish.ts'),
+    };
+    // Every write of the client is in the map.
+    const writes = Object.entries(OPERATIONS)
+      .filter(([, d]) => 'write' in d && d.write)
+      .map(([n]) => n)
+      .sort();
+    assert.deepEqual(writes, Object.keys(OWNER).sort());
     const calls = (src: string, op: string) => new RegExp(`\\.${op}\\(`).test(src);
     const found: string[] = [];
     for (const { rel, src } of serverSources()) {
       if (rel === CLIENT) continue;
-      for (const op of ['createIssueComment', 'addIssueLabels', 'removeIssueLabel']) {
-        if (rel !== TRANSITION && calls(src, op)) found.push(`${rel}: ${op}`);
-      }
-      if (rel !== LABELS_FILE && calls(src, 'createLabel')) found.push(`${rel}: createLabel`);
+      for (const [op, owner] of Object.entries(OWNER)) if (rel !== owner && calls(src, op)) found.push(`${rel}: ${op}`);
     }
     assert.deepEqual(found, []);
-    // Positive control.
+    // Positive controls.
     assert.ok(calls(readFileSync(join(REPO, 'server/src/workflow/transition.ts'), 'utf8'), 'createIssueComment'));
+    assert.ok(calls(readFileSync(join(REPO, 'server/src/workflow/plan-publish.ts'), 'utf8'), 'putFileContents'));
   });
 
   test('positive control: checkout.ts does start git', () => {

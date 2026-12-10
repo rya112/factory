@@ -28,6 +28,7 @@ import {
   runWebhookDeliveries,
 } from './jobs/github.ts';
 import { HEARTBEAT_CRON, HEARTBEAT_QUEUE, runHeartbeat } from './jobs/heartbeat.ts';
+import { PLANS_CRON, PLANS_QUEUE, runPlanGate } from './jobs/plans.ts';
 import { PRIORITIZE_CRON, PRIORITIZE_EXPIRE_SECONDS, PRIORITIZE_QUEUE, runPrioritize } from './jobs/prioritize.ts';
 import { RETENTION_CRON, RETENTION_QUEUE, runRetention } from './jobs/retention.ts';
 import { markStaleRuns, STALE_RUNS_CRON, STALE_RUNS_QUEUE } from './jobs/stale-runs.ts';
@@ -109,6 +110,11 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, opts: W
     await boss.work(PRIORITIZE_QUEUE, async () => {
       await runPrioritize({ pool, client, timeZone: agent.budget.timeZone, log });
     });
+
+    // Gate 2 (plan 005, PR 1): plan pull requests merged or closed by a human. No AI.
+    await boss.createQueue(PLANS_QUEUE, { policy: 'singleton' });
+    await boss.schedule(PLANS_QUEUE, PLANS_CRON);
+    await boss.work(PLANS_QUEUE, () => runPlanGate(pool, client, log));
 
     // Triage (plan 004, PR 2): only with AI configured too.
     const checkout = { root: githubConfig.checkout.dir, maxBytes: githubConfig.checkout.maxBytes };
