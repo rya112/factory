@@ -19,9 +19,10 @@ import { GitHubClient } from '../github/client.ts';
 import { loadGitHubConfig } from '../github/config.ts';
 import { findRepository, RepositoryError, type RepositoryRow } from '../github/repos.ts';
 import { askForInfo, markReady, reject, unmarkSensitive } from '../workflow/gate.ts';
-import { autoReorder, latestQueue, type PrioritizeResult, prioritizeRepository, type RankedIssue } from '../workflow/priority.ts';
+import { CRITERIA, latestQueue, type PrioritizeResult, prioritizeRepository, type RankedIssue } from '../workflow/priority.ts';
 import type { TransitionResult } from '../workflow/transition.ts';
 import { backlogIssues, type TriageDeps, type TriageResult, triageIssue } from '../workflow/triage.ts';
+import { printable } from './printable.ts';
 
 const USAGE = `usage: issues list <owner/name>
        issues triage <owner/name#N> [--dry-run]
@@ -53,11 +54,11 @@ function describeTransition(t: TransitionResult): string {
 
 function describeTriage(n: number, r: TriageResult): string[] {
   if (r.status === 'skipped') return [`#${n}: skipped (${r.reason})`];
-  if (r.status === 'failed') return [`#${n}: failed (${r.runStatus}: ${r.error}); nothing was published`];
+  if (r.status === 'failed') return [`#${n}: failed (${r.runStatus}: ${printable(r.error, 300)}); nothing was published`];
   const lines = [
     `#${n}: ${r.status === 'dry_run' ? 'dry run, would go to' : r.status === 'done' ? 'triaged, now' : 'triaged, but the transition was cancelled; would go to'} ${r.to} (US$ ${r.costUsd.toFixed(4)}, run ${r.runId})`,
-    `  type ${r.output.issueType}${r.output.typeWasInferred ? ' (inferred)' : ''}, effort ${r.output.effort}, severity ${r.output.severity ?? '-'}, sensitive ${r.sensitive ? `yes (${r.sensitiveReasons.join('; ')})` : 'no'}`,
-    `  summary: ${r.output.summary}`,
+    `  type ${r.output.issueType}${r.output.typeWasInferred ? ' (inferred)' : ''}, effort ${r.output.effort}, severity ${r.output.severity ?? '-'}, sensitive ${r.sensitive ? `yes (${printable(r.sensitiveReasons.join('; '))})` : 'no'}`,
+    `  summary: ${printable(r.output.summary)}`,
   ];
   if (r.status === 'cancelled' && r.transition?.status === 'cancelled') lines.push(`  cancelled: ${r.transition.reason}`);
   if (r.commentBlocked) lines.push(`  comment not published: ${r.commentBlocked}`);
@@ -72,24 +73,25 @@ function describeTriage(n: number, r: TriageResult): string[] {
 function describeRanked(i: RankedIssue): string[] {
   const head = i.rank === null ? 'blocked' : `${i.rank}.`;
   const lines = [
-    `${head.padEnd(8)} #${String(i.number).padEnd(6)} ${i.band.toUpperCase()} ${String(i.score).padStart(3)}${i.stalled ? ' STALLED' : ''}  ${i.title.slice(0, 70)}`,
+    `${head.padEnd(8)} #${String(i.number).padEnd(6)} ${i.band.toUpperCase()} ${String(i.score).padStart(3)}${i.stalled ? ' STALLED' : ''}  ${printable(i.title, 70)}`,
   ];
   if (i.blockedReasons.length) lines.push(`           ${i.blockedReasons.join('; ')}`);
   lines.push(
-    `           ${Object.entries(i.components)
-      .map(([k, c]) => `${k} ${c.points}/${c.max} (${c.reason})`)
-      .join(' · ')}`,
+    `           ${CRITERIA.map((k) => {
+      const c = i.components[k];
+      return `${k} ${c.points}/${c.max} (${c.reason})`;
+    }).join(' · ')}`,
   );
   return lines;
 }
 
-function describePrioritization(r: PrioritizeResult, auto: boolean): string[] {
+function describePrioritization(r: PrioritizeResult): string[] {
   if (r.status === 'deferred') return [`deferred: ${r.reason}`];
   const lines = [
     `run ${r.runId}: ${r.issues.length} issues, ${r.issues.filter((i) => i.rank === null).length} blocked, blocking from ${r.blockingSource}`,
     r.mode === 'applied'
       ? `bands applied: ${r.labelsChanged} label change(s)${r.labelsPending ? `, ${r.labelsPending} pending` : ''}`
-      : `suggestion only (auto-reorder is ${auto ? 'on' : 'off'}): nothing written on GitHub; apply with --confirm`,
+      : `suggestion only (${r.suggestedBecause === 'first_run' ? 'first run of this repository' : 'auto-reorder is off'}): nothing written on GitHub; apply with --confirm`,
   ];
   for (const e of r.errors) lines.push(`  error ${e}`);
   for (const i of r.issues) lines.push(...describeRanked(i));
@@ -123,7 +125,7 @@ export async function runIssuesCli(deps: CliDeps, args: string[]): Promise<void>
       if (!rows.length) print('No open issues synchronized yet.');
       for (const r of rows) {
         print(
-          `#${String(r.number).padEnd(6)} ${r.state.padEnd(10)} ${r.sensitive ? 'sensitive ' : '          '}effort=${r.effort ?? '-'} triages=${r.triage_count}  ${r.title.slice(0, 80)}`,
+          `#${String(r.number).padEnd(6)} ${r.state.padEnd(10)} ${r.sensitive ? 'sensitive ' : '          '}effort=${r.effort ?? '-'} triages=${r.triage_count}  ${printable(r.title, 80)}`,
         );
       }
       return;
@@ -181,7 +183,7 @@ export async function runIssuesCli(deps: CliDeps, args: string[]): Promise<void>
       const repo = await repoOf(target);
       const confirm = rest.includes('--confirm');
       const r = await prioritizeRepository(pool, client, repo, { trigger: 'manual', actor: 'operator', confirm });
-      for (const l of describePrioritization(r, await autoReorder(pool, repo.id))) print(l);
+      for (const l of describePrioritization(r)) print(l);
       return;
     }
     case 'queue': {

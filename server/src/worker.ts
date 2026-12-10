@@ -28,10 +28,10 @@ import {
   runWebhookDeliveries,
 } from './jobs/github.ts';
 import { HEARTBEAT_CRON, HEARTBEAT_QUEUE, runHeartbeat } from './jobs/heartbeat.ts';
-import { PRIORITIZE_CRON, PRIORITIZE_QUEUE, runPrioritize } from './jobs/prioritize.ts';
+import { PRIORITIZE_CRON, PRIORITIZE_EXPIRE_SECONDS, PRIORITIZE_QUEUE, runPrioritize } from './jobs/prioritize.ts';
 import { RETENTION_CRON, RETENTION_QUEUE, runRetention } from './jobs/retention.ts';
 import { markStaleRuns, STALE_RUNS_CRON, STALE_RUNS_QUEUE } from './jobs/stale-runs.ts';
-import { runTriage, TRIAGE_CRON, TRIAGE_QUEUE } from './jobs/triage.ts';
+import { runTriage, TRIAGE_CRON, TRIAGE_EXPIRE_SECONDS, TRIAGE_QUEUE } from './jobs/triage.ts';
 import { REDACT_PATHS } from './log/redaction.ts';
 
 export interface Worker {
@@ -102,7 +102,9 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, opts: W
     await boss.work(GITHUB_RECONCILE_QUEUE, () => runReconcile(pool, client, log));
 
     // Daily prioritization (plan 004, PR 3): code only, no AI.
-    await boss.createQueue(PRIORITIZE_QUEUE, { policy: 'singleton' });
+    await boss.createQueue(PRIORITIZE_QUEUE, { policy: 'singleton', expireInSeconds: PRIORITIZE_EXPIRE_SECONDS });
+    // createQueue does not change a queue that already exists: set the expiry explicitly.
+    await boss.updateQueue(PRIORITIZE_QUEUE, { expireInSeconds: PRIORITIZE_EXPIRE_SECONDS });
     await boss.schedule(PRIORITIZE_QUEUE, PRIORITIZE_CRON);
     await boss.work(PRIORITIZE_QUEUE, async () => {
       await runPrioritize({ pool, client, timeZone: agent.budget.timeZone, log });
@@ -113,7 +115,8 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, opts: W
     const leftovers = await cleanupCheckouts(checkout.root);
     if (leftovers.length) log.info({ removed: leftovers }, 'interrupted checkouts removed');
     if (agent.apiKey) {
-      await boss.createQueue(TRIAGE_QUEUE, { policy: 'singleton' });
+      await boss.createQueue(TRIAGE_QUEUE, { policy: 'singleton', expireInSeconds: TRIAGE_EXPIRE_SECONDS });
+      await boss.updateQueue(TRIAGE_QUEUE, { expireInSeconds: TRIAGE_EXPIRE_SECONDS });
       await boss.schedule(TRIAGE_QUEUE, TRIAGE_CRON);
       await boss.work(TRIAGE_QUEUE, async () => {
         await runTriage({ pool, client, gateway, checkout, log });
