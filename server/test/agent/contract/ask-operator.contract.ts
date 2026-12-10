@@ -31,6 +31,9 @@ const DATA: TaskData<'plan'> = {
   operator_answers: '(none)',
   language: 'English',
   code: 'not available (contract test). Do not use tools.',
+  current_plan: '(none: this is the first version)',
+  review: '(none)',
+  round: '(none: first version)',
 };
 
 const ask = (n: number) => ({

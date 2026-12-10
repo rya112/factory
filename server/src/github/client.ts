@@ -163,6 +163,8 @@ export interface PullRequestReview {
 
 export interface ReviewComment {
   id: number;
+  /** The review the comment belongs to. */
+  pull_request_review_id: number | null;
   user: { login: string; type: string } | null;
   body: string;
   path: string;

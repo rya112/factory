@@ -217,14 +217,21 @@ describe('plan 005 PR 1: plans and gate 2', () => {
     test('RQ-5: merge = gate 2: plan_approved, with the merge commit and the plan as merged (human edit included)', async () => {
       const repo = await setup();
       const r = await published(repo);
-      // Still open: nothing happens, no PR read while the poll sees it open.
+      // Still open: read once (reviews, files), then not again while the poll sees no change (PR 3).
       await pollRepository(db.pool, client, repo);
-      const reads = gh.calls.filter((c) => c.path.endsWith(`/pulls/${r.prNumber}`)).length;
+      const reads = () => gh.calls.filter((c) => c.path.includes(`/pulls/${r.prNumber}`)).length;
+      const before = reads();
       assert.deepEqual(
         (await checkPlanReviews(db.pool, client, repo, { owner: OWNER })).map((o) => o.result),
         ['open'],
       );
-      assert.equal(gh.calls.filter((c) => c.path.endsWith(`/pulls/${r.prNumber}`)).length, reads);
+      assert.ok(reads() > before, 'first check reads the open PR');
+      const once = reads();
+      assert.deepEqual(
+        (await checkPlanReviews(db.pool, client, repo, { owner: OWNER })).map((o) => o.result),
+        ['open'],
+      );
+      assert.equal(reads(), once, 'no change seen by the poll: not read again');
 
       const merge = gh.mergePull('acme', 'api', r.prNumber, {
         path: 'docs/plans/1-crash-on-save.md',

@@ -172,6 +172,24 @@ export function buildPlanOpenedComment(prNumber: number): string {
   ].join('\n');
 }
 
+/**
+ * Issue comment after a review round (plan 005, RQ-18): the new version is in the same pull
+ * request. Nothing from the review is repeated here.
+ */
+export function buildPlanRevisedComment(prNumber: number, round: number, maxRounds: number): string {
+  const pr = positive(prNumber, 'pull request number');
+  const r = positive(round, 'round');
+  const max = positive(maxRounds, 'maximum rounds');
+  if (r > max) throw new CommentError('round above the maximum');
+  return [
+    PLAN_NOTE,
+    '',
+    `The plan in #${pr} was revised after the review, round ${r} of ${max}.${r === max ? ' Further changes are up to a human: edit the plan in the pull request, or close it to discard the plan.' : ''}`,
+    '',
+    `<!-- factory:plan-revised pr=${pr} round=${r} -->`,
+  ].join('\n');
+}
+
 /** Issue comment at gate 2: the plan pull request was merged by a human. */
 export function buildPlanApprovedComment(prNumber: number, mergeCommitSha: string): string {
   const pr = positive(prNumber, 'pull request number');

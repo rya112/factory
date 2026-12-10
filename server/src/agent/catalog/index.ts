@@ -129,7 +129,19 @@ const PLAN_OUTPUT_SCHEMA = {
   additionalProperties: false,
 } as const;
 
-const PLAN_VARIABLES = ['issue', 'body', 'comments', 'triage', 'known_issues', 'operator_answers', 'language', 'code'] as const;
+const PLAN_VARIABLES = [
+  'issue',
+  'body',
+  'comments',
+  'triage',
+  'known_issues',
+  'operator_answers',
+  'language',
+  'code',
+  'current_plan',
+  'review',
+  'round',
+] as const;
 
 export const TASKS = {
   /** Proves the whole path (gateway, SDK, cost, validation) with the cheapest possible run. */
@@ -212,12 +224,13 @@ export const TASKS = {
   }),
   /**
    * Implementation plan of a ready issue (plan 005, RQ-8, D-3, D-4). Read level, in the read-only
-   * checkout. May ask the operator (ask_operator, D-5). The Factory builds and sanitizes the
+   * checkout. May ask the operator (ask_operator, D-5); v2 also revises a plan after a review
+   * (RQ-18, never with questions). The Factory builds and sanitizes the
    * document from the closed output; the model never writes the published text.
    */
   plan: defineTask({
-    description: 'Implementation plan of a validated issue, read against the code; may ask the operator a question.',
-    promptVersion: 1,
+    description: 'Implementation plan of a validated issue, read against the code, or a revision after a review; may ask the operator.',
+    promptVersion: 2,
     variables: PLAN_VARIABLES,
     model: 'claude-sonnet-5-5',
     effort: 'high',
@@ -230,7 +243,7 @@ export const TASKS = {
   /** The same plan for large (effort L) or sensitive issues (D-4): Opus, medium effort, higher ceiling. */
   plan_large: defineTask({
     description: 'Implementation plan of a large or sensitive validated issue (stronger model, higher ceiling).',
-    promptVersion: 1,
+    promptVersion: 2,
     prompt: 'plan',
     variables: PLAN_VARIABLES,
     model: 'claude-opus-5-5',

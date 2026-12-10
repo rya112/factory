@@ -56,9 +56,19 @@ export interface FakePull {
   /** Files of the base branch when the PR was opened (to list the files the PR changes). */
   baseFiles?: Record<string, { content: string; sha: string }>;
   user?: { login: string; type: string };
-  reviews?: { id: number; user?: { login: string; type: string }; state: string; body: string; author_association?: string }[];
+  reviews?: {
+    id: number;
+    user?: { login: string; type: string };
+    state: string;
+    body: string;
+    author_association?: string;
+    /** Commit reviewed (default: the head of the PR branch now). */
+    commit_id?: string;
+  }[];
   reviewComments?: {
     id: number;
+    /** Review the comment belongs to. */
+    review?: number;
     user?: { login: string; type: string };
     body: string;
     path: string;
@@ -624,7 +634,7 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
                 state: x.state,
                 body: x.body,
                 submitted_at: at,
-                commit_id: head,
+                commit_id: x.commit_id ?? head,
                 author_association: x.author_association ?? 'OWNER',
               }))
             : (pull.reviewComments ?? []).map((x) => ({
@@ -633,6 +643,7 @@ export async function startFakeGitHub(installations: FakeInstallation[] = []): P
                 body: x.body,
                 path: x.path,
                 line: x.line ?? null,
+                pull_request_review_id: x.review ?? null,
                 created_at: at,
                 commit_id: head,
                 author_association: x.author_association ?? 'OWNER',
