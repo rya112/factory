@@ -5,6 +5,16 @@ import type { Level } from '../permissions.ts';
 
 export type Effort = 'low' | 'medium' | 'high';
 
+/** A question the agent asked the operator through the ask_operator tool (decision 35; plan 005, RQ-13). */
+export interface OperatorQuestion {
+  question: string;
+  why: string;
+  options: string[];
+}
+
+/** Limits of the ask_operator tool input (also enforced by the tool's schema). */
+export const OPERATOR_QUESTION_LIMITS = { question: 500, why: 300, options: 4, option: 100 } as const;
+
 export interface EngineRequest {
   level: Level;
   model: string;
@@ -20,6 +30,11 @@ export interface EngineRequest {
   cwd?: string;
   /** Wall-clock limit; the run is aborted after it. */
   timeoutMs: number;
+  /**
+   * Offer the ask_operator tool, recording at most `max` questions. The tool never approves
+   * anything: it stores the question and tells the agent to stop (plan 005, D-5).
+   */
+  operatorQuestions?: { max: number };
 }
 
 export interface EngineUsage {
@@ -45,6 +60,8 @@ export interface EngineResult {
   durationMs: number;
   /** Short reason, no secrets (masked by the gateway before it is stored). */
   error?: string;
+  /** Questions recorded by ask_operator during the run (only when the request offered it). */
+  questions?: OperatorQuestion[];
 }
 
 /** One message of the run, for the transcript. */

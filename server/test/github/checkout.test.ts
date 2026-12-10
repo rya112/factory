@@ -3,15 +3,27 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, beforeEach, describe, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { CONTENTS_READ_PERMISSIONS } from '../../src/github/app-auth.ts';
-import { CheckoutError, checkoutDir, type GitRunner, gitEnv, runGit, syncCheckout } from '../../src/github/checkout.ts';
+import {
+  CheckoutBusyError,
+  CheckoutError,
+  CLEANUP_MIN_AGE_MS,
+  checkoutDir,
+  cleanupCheckouts,
+  type GitRunner,
+  gitEnv,
+  runGit,
+  syncCheckout,
+  withCheckout,
+} from '../../src/github/checkout.ts';
 import { GitHubClient } from '../../src/github/client.ts';
 import type { RepositoryRow } from '../../src/github/repos.ts';
+import { createTestDb, skipWithoutDb, type TestDb } from '../support/test-db.ts';
 import { type FakeGitHub, startFakeGitHub } from './support/fake-github.ts';
 
 const tmp = mkdtempSync(join(tmpdir(), 'factory-checkout-test-'));
@@ -213,5 +225,55 @@ describe('plan 004 RQ-6: read-only checkout', () => {
 
   test('the checkout root must be absolute', async () => {
     await assert.rejects(syncCheckout(client, repo, { ...local, root: 'relative/dir' }), /absolute/);
+  });
+
+  test('#19: cleanup removes only interrupted clones older than two hours', async () => {
+    mkdirSync(root, { recursive: true });
+    const old = join(root, 'repo-7.tmp-old');
+    const young = join(root, 'repo-7.tmp-young');
+    mkdirSync(old);
+    mkdirSync(young);
+    mkdirSync(join(root, 'repo-7'));
+    const past = new Date(Date.now() - CLEANUP_MIN_AGE_MS - 60_000);
+    utimesSync(old, past, past);
+    assert.deepEqual(await cleanupCheckouts(root), ['repo-7.tmp-old']);
+    assert.ok(existsSync(young), 'another process may still be cloning');
+    assert.ok(existsSync(join(root, 'repo-7')), 'checkouts stay');
+  });
+
+  describe('#19: lock across processes', { skip: skipWithoutDb }, () => {
+    let db: TestDb;
+    before(async () => {
+      db = await createTestDb();
+    });
+    after(async () => {
+      await db?.drop();
+    });
+
+    test('a checkout held by another process: CheckoutBusyError after the timeout, git never runs', async () => {
+      const other = await db.pool.connect();
+      try {
+        await other.query("SELECT pg_advisory_lock(hashtextextended('factory:checkout:' || $1, 0))", [String(repo.id)]);
+        let ran = false;
+        await assert.rejects(
+          withCheckout(client, repo, { ...local, pool: db.pool, lockTimeoutMs: 300 }, async () => {
+            ran = true;
+          }),
+          (e) => e instanceof CheckoutBusyError && !(e instanceof CheckoutError),
+        );
+        assert.equal(ran, false);
+        assert.ok(!existsSync(checkoutDir(root, repo)), 'nothing cloned');
+        await other.query("SELECT pg_advisory_unlock(hashtextextended('factory:checkout:' || $1, 0))", [String(repo.id)]);
+      } finally {
+        other.release();
+      }
+      // Free again: the checkout runs, and the lock is released afterwards.
+      const r = await withCheckout(client, repo, { ...local, pool: db.pool, lockTimeoutMs: 300 }, async (co) => co.status);
+      assert.equal(r, 'ok');
+      const free = await db.pool.query("SELECT pg_try_advisory_lock(hashtextextended('factory:checkout:' || $1, 0)) AS ok", [
+        String(repo.id),
+      ]);
+      assert.equal(free.rows[0].ok, true);
+    });
   });
 });

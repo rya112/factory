@@ -8,14 +8,26 @@ import type { GitHubClient } from '../github/client.ts';
 import { LABELS } from '../github/labels.ts';
 import type { RepositoryRow } from '../github/repos.ts';
 import { buildOperatorComment } from './comment.ts';
+import { requestPlan } from './plan.ts';
 import type { WorkflowState } from './states.ts';
 import { type TransitionResult, transition, WorkflowError, workflowState } from './transition.ts';
 
-/** `ready`: only an issue the triage already looked at (state triage). */
-export async function markReady(pool: Pool, client: GitHubClient, repo: RepositoryRow, number: number): Promise<TransitionResult> {
+/**
+ * `ready`: only an issue the triage already looked at (state triage). Unless `plan` is false
+ * (`ready --no-plan`), the issue is queued for its plan (plan 005, D-7).
+ */
+export async function markReady(
+  pool: Pool,
+  client: GitHubClient,
+  repo: RepositoryRow,
+  number: number,
+  opts: { plan?: boolean } = {},
+): Promise<TransitionResult> {
   const from = await workflowState(pool, repo.id, number);
   if (from !== 'triage') throw new WorkflowError(`only a triaged issue can be marked ready (it is ${from})`);
-  return transition(pool, client, { repo, number, from, to: 'ready', actor: 'operator', reason: 'gate 1: ready' });
+  const t = await transition(pool, client, { repo, number, from, to: 'ready', actor: 'operator', reason: 'gate 1: ready' });
+  if (t.status === 'done' && opts.plan !== false) await requestPlan(pool, repo, number, 'operator');
+  return t;
 }
 
 /** `needs-info "<text>"`: publishes the operator's text (cleaned, without the AI header). */

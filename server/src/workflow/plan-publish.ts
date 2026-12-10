@@ -35,6 +35,9 @@ export interface PlanRow {
   needs_human: boolean;
   needs_human_reason: string | null;
   gate_failures: number;
+  lease_until: Date | null;
+  lease_token: string | null;
+  question_rounds: number;
   merge_commit_sha: string | null;
   approved_blob_sha: string | null;
 }
@@ -75,7 +78,7 @@ export async function livePlan(pool: Pick<Pool, 'query'>, repositoryId: number, 
 }
 
 /** RQ-3: plans only where the default branch requires a pull request. Recorded when refused. */
-async function assertPlanWritable(pool: Pool, client: GitHubClient, repo: RepositoryRow, number: number): Promise<void> {
+export async function assertPlanWritable(pool: Pool, client: GitHubClient, repo: RepositoryRow, number: number): Promise<void> {
   const full = await assertWritable(pool, repo, number);
   const protection = await checkProtection(client, repo.installation_id, repo.owner, repo.name, repo.default_branch);
   if (protection !== repo.default_branch_protection) {
@@ -94,15 +97,18 @@ async function assertPlanWritable(pool: Pool, client: GitHubClient, repo: Reposi
 }
 
 /**
- * Starts a plan: ready -> planning, with a new plan row in drafting. The branch and path are fixed
- * here, from the issue number and title.
+ * Reserves a plan for a ready issue: a new plan row in drafting (with the branch and path fixed
+ * here, from the issue number and title), held by a lease while the plan task runs. The issue stays
+ * in ready, and nothing is written on GitHub, until the run produced a plan or a question
+ * (enterPlanning). Refused without a pull request rule on the default branch (RQ-3).
  */
-export async function startPlan(
+export async function reservePlan(
   pool: Pool,
   client: GitHubClient,
   repo: RepositoryRow,
   number: number,
-): Promise<{ plan: PlanRow; transition: TransitionResult }> {
+  opts: { leaseMinutes?: number } = {},
+): Promise<PlanRow> {
   const from = await workflowState(pool, repo.id, number);
   if (from !== 'ready') throw new WorkflowError(`a plan starts only from ready (the issue is ${from})`);
   await assertPlanWritable(pool, client, repo, number);
@@ -123,25 +129,54 @@ export async function startPlan(
     ).rows[0]?.v ?? 0) + 1;
   const { branch, path } = planNames(number, issue.rows[0].title, version);
 
-  // Earlier versions keep their rows (history); the unique indexes refuse a second live plan.
-  const plan = (
-    await pool.query<PlanRow>(
-      `INSERT INTO plans (repository_id, number, version, branch, path, base_branch) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [repo.id, number, version, branch, path, repo.default_branch],
-    )
-  ).rows[0] as PlanRow;
-  // The plan row exists only while the issue is in planning: if the transition is cancelled or
-  // fails, the row is closed, so a new start is never blocked by a plan that never began.
-  const closeRow = () => pool.query(`UPDATE plans SET state = 'closed', closed_at = now(), updated_at = now() WHERE id = $1`, [plan.id]);
+  // Earlier versions keep their rows (history); the unique indexes refuse a second live plan, so
+  // two runs reserving the same issue at once cannot both go on.
+  try {
+    return (
+      await pool.query<PlanRow>(
+        `INSERT INTO plans (repository_id, number, version, branch, path, base_branch, lease_until, lease_token)
+         VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7::int > 0 THEN now() + make_interval(mins => $7::int) END,
+                 CASE WHEN $7::int > 0 THEN gen_random_uuid() END)
+         RETURNING *`,
+        [repo.id, number, version, branch, path, repo.default_branch, opts.leaseMinutes ?? 0],
+      )
+    ).rows[0] as PlanRow;
+  } catch (e) {
+    if ((e as { code?: string }).code === '23505') throw new WorkflowError(`#${number} already has a plan in progress`);
+    throw e;
+  }
+}
+
+/** Closes a plan row that never reached a pull request (nothing on GitHub to undo). */
+export async function closePlanRow(pool: Pick<Pool, 'query'>, planId: number): Promise<void> {
+  await pool.query(
+    `UPDATE plans SET state = 'closed', closed_at = now(), lease_until = NULL, lease_token = NULL, updated_at = now()
+      WHERE id = $1 AND state IN ('drafting', 'waiting_operator')`,
+    [planId],
+  );
+  await cancelQuestions(pool, planId);
+}
+
+/** Questions of a closed plan no longer wait for an answer. */
+async function cancelQuestions(pool: Pick<Pool, 'query'>, planId: number): Promise<void> {
+  await pool.query(`UPDATE operator_questions SET state = 'cancelled' WHERE plan_id = $1 AND state = 'pending'`, [planId]);
+}
+
+/**
+ * ready -> planning for a reserved plan. If the transition is cancelled or fails, the row is
+ * closed, so a new start is never blocked by a plan that never began.
+ */
+export async function enterPlanning(pool: Pool, client: GitHubClient, repo: RepositoryRow, plan: PlanRow): Promise<TransitionResult> {
+  const number = plan.number;
   let t: TransitionResult;
   try {
-    t = await transition(pool, client, { repo, number, from, to: 'planning', actor: 'system', reason: 'plan started' });
+    t = await transition(pool, client, { repo, number, from: 'ready', to: 'planning', actor: 'system', reason: 'plan started' });
   } catch (e) {
-    await closeRow();
+    await closePlanRow(pool, plan.id);
     throw e;
   }
   if (t.status !== 'done') {
-    await closeRow();
+    await closePlanRow(pool, plan.id);
     throw new WorkflowError(`#${number}: the plan was not started (${t.reason})`);
   }
   await recordAudit(pool, {
@@ -149,8 +184,20 @@ export async function startPlan(
     action: 'workflow.plan.started',
     repo: `${repo.owner}/${repo.name}`,
     subject: `#${number}`,
-    details: { planId: plan.id, version: plan.version, branch, path },
+    details: { planId: plan.id, version: plan.version, branch: plan.branch, path: plan.path },
   });
+  return t;
+}
+
+/** Starts a plan at once: reservePlan + enterPlanning (ready -> planning). */
+export async function startPlan(
+  pool: Pool,
+  client: GitHubClient,
+  repo: RepositoryRow,
+  number: number,
+): Promise<{ plan: PlanRow; transition: TransitionResult }> {
+  const plan = await reservePlan(pool, client, repo, number);
+  const t = await enterPlanning(pool, client, repo, plan);
   return { plan, transition: t };
 }
 
@@ -181,6 +228,7 @@ export async function abandonPlan(
     });
     if (t.status === 'done') {
       await pool.query(`UPDATE plans SET state = 'closed', closed_at = now(), updated_at = now() WHERE id = $1`, [plan.id]);
+      await cancelQuestions(pool, plan.id);
     }
     return t;
   });

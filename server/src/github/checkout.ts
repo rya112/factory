@@ -9,13 +9,17 @@
 // - symlinks are checked out as plain files (core.symlinks=false): a link to /run/factory-secrets
 //   or /etc must not let the agent read outside the repository;
 // - only https is allowed as transport;
-// - repositories larger than the limit are not cloned (the triage runs without code).
+// - repositories larger than the limit are not cloned (the triage runs without code);
+// - one process at a time per repository (plan 005, RQ-16, #19): a Postgres advisory lock is held
+//   while the agent reads, so the worker and the command line never refresh a checkout under each
+//   other; the in-process lock still orders the jobs of one process.
 
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { mask } from '../agent/masking.ts';
+import type { Pool } from '../db/pool.ts';
 import type { GitHubClient } from './client.ts';
 import type { RepositoryRow } from './repos.ts';
 
@@ -51,6 +55,48 @@ export interface CheckoutOptions {
   remoteUrl?: (owner: string, name: string) => string;
   allowFileProtocol?: boolean;
   timeoutMs?: number;
+  /** Database of the Factory: with it, a checkout is also locked across processes (#19). */
+  pool?: Pool;
+  /** Longest wait for another process to release the repository (default CHECKOUT_LOCK_TIMEOUT_MS). */
+  lockTimeoutMs?: number;
+}
+
+/** Above the longest run (the gateway stops one at 20 minutes) plus the git operations. */
+export const CHECKOUT_LOCK_TIMEOUT_MS = 30 * 60 * 1000;
+const LOCK_POLL_MS = 1000;
+
+/** Another process held the repository's checkout longer than the timeout. */
+export class CheckoutBusyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CheckoutBusyError';
+  }
+}
+
+/**
+ * Session advisory lock per repository on one connection, held while `fn` runs. A single-bigint key
+ * (hash of a fixed prefix and the repository id), apart from the issue and plan locks.
+ */
+async function withProcessLock<T>(o: CheckoutOptions, repo: Pick<RepositoryRow, 'id'>, fn: () => Promise<T>): Promise<T> {
+  if (!o.pool) return fn();
+  const c = await o.pool.connect();
+  const key = `factory:checkout:${repo.id}`;
+  try {
+    const deadline = Date.now() + (o.lockTimeoutMs ?? CHECKOUT_LOCK_TIMEOUT_MS);
+    for (;;) {
+      const r = await c.query<{ ok: boolean }>('SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS ok', [key]);
+      if (r.rows[0]?.ok) break;
+      if (Date.now() >= deadline) throw new CheckoutBusyError('the checkout of this repository is in use by another process');
+      await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
+    }
+    try {
+      return await fn();
+    } finally {
+      await c.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [key]).catch(() => {});
+    }
+  } finally {
+    c.release();
+  }
 }
 
 export type CheckoutResult =
@@ -173,7 +219,7 @@ function withLock<T>(dir: string, fn: () => Promise<T>): Promise<T> {
 export async function syncCheckout(client: GitHubClient, repo: RepositoryRow, o: CheckoutOptions): Promise<CheckoutResult> {
   if (!isAbsolute(o.root)) throw new CheckoutError('checkout root must be an absolute path');
   const dir = checkoutDir(o.root, repo);
-  return withLock(dir, () => doSync(client, repo, o, dir));
+  return withLock(dir, () => withProcessLock(o, repo, () => doSync(client, repo, o, dir)));
 }
 
 /**
@@ -188,15 +234,26 @@ export async function withCheckout<T>(
 ): Promise<T> {
   if (!isAbsolute(o.root)) throw new CheckoutError('checkout root must be an absolute path');
   const dir = checkoutDir(o.root, repo);
-  return withLock(dir, async () => fn(await doSync(client, repo, o, dir)));
+  return withLock(dir, () => withProcessLock(o, repo, async () => fn(await doSync(client, repo, o, dir))));
 }
 
-/** Removes leftovers of clones interrupted by a restart (`repo-<id>.tmp-*`). Called at worker start. */
-export async function cleanupCheckouts(root: string): Promise<string[]> {
+/** Clones younger than this may belong to another process still cloning (the command line, #19). */
+export const CLEANUP_MIN_AGE_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * Removes leftovers of clones interrupted by a restart (`repo-<id>.tmp-*`), only when older than
+ * CLEANUP_MIN_AGE_MS. Called at worker start.
+ */
+export async function cleanupCheckouts(root: string, now = Date.now()): Promise<string[]> {
   const entries = await readdir(root).catch(() => [] as string[]);
   const removed: string[] = [];
   for (const name of entries) {
     if (/^repo-\d+\.tmp-/.test(name)) {
+      const age = await stat(join(root, name)).then(
+        (s) => now - s.mtimeMs,
+        () => 0,
+      );
+      if (age < CLEANUP_MIN_AGE_MS) continue;
       await rm(join(root, name), { recursive: true, force: true });
       removed.push(name);
     }

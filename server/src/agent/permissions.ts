@@ -38,6 +38,13 @@ export const ALWAYS_DENIED = ['Bash(git push)', 'Bash(git push *)', 'Bash(git * 
 const READ_TOOLS = ['Read', 'Grep', 'Glob'];
 
 /**
+ * The Factory's own in-process tool for questions to the operator (decision 35; plan 005, RQ-13).
+ * Server key `factory`; added to allowedTools by exact name only for the tasks that declare it.
+ */
+export const OPERATOR_MCP_SERVER = 'factory';
+export const ASK_OPERATOR_TOOL = `mcp__${OPERATOR_MCP_SERVER}__ask_operator`;
+
+/**
  * Paths the agent must never edit (spec RF5). Relative rules (`./`) resolve against the session cwd.
  * Both Edit and Write are listed: a deny on one tool name is not assumed to cover the other.
  */

@@ -187,5 +187,62 @@
       "systemPrompt",
       "tools"
     ]
+  },
+  "read+ask_operator": {
+    "tools": ["Read", "Grep", "Glob"],
+    "allowedTools": ["mcp__github__get_issue", "mcp__github__get_pull_request", "mcp__github__search_code", "mcp__factory__ask_operator"],
+    "disallowedTools": [
+      "Bash(git push)",
+      "Bash(git push *)",
+      "Bash(git * push)",
+      "Bash(git * push *)",
+      "mcp__github__create_pull_request",
+      "mcp__github__merge_pull_request",
+      "mcp__github__add_issue_comment",
+      "mcp__github__update_issue",
+      "mcp__github__push_files",
+      "mcp__github__create_or_update_file",
+      "mcp__github__delete_file"
+    ],
+    "permissionMode": "dontAsk",
+    "settingSources": [],
+    "strictMcpConfig": true,
+    "persistSession": false,
+    "mcpServers": {
+      "factory": {
+        "type": "sdk"
+      }
+    },
+    "hooks": null,
+    "sandbox": null,
+    "envKeys": [
+      "ANTHROPIC_API_KEY",
+      "CLAUDE_AGENT_SDK_CLIENT_APP",
+      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+      "CLAUDE_CONFIG_DIR",
+      "DISABLE_AUTOUPDATER",
+      "DISABLE_ERROR_REPORTING",
+      "DISABLE_TELEMETRY",
+      "HOME",
+      "USERPROFILE"
+    ],
+    "optionKeys": [
+      "allowedTools",
+      "canUseTool",
+      "cwd",
+      "disallowedTools",
+      "env",
+      "maxBudgetUsd",
+      "maxTurns",
+      "mcpServers",
+      "model",
+      "outputFormat",
+      "permissionMode",
+      "persistSession",
+      "settingSources",
+      "strictMcpConfig",
+      "systemPrompt",
+      "tools"
+    ]
   }
 }
