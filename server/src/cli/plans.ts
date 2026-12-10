@@ -1,6 +1,8 @@
 // Plans and questions to the operator from the command line, until the interface exists
-// (plan 005, RQ-9, RQ-14, RQ-21).
-//   npm run plans -- start owner/name#N          plan a ready issue now (or continue one after the answers)
+// (plan 005, RQ-9, RQ-14, RQ-21; #31).
+//   npm run plans -- list [owner/name]           live plans, what each waits for, and how to move it on
+//   npm run plans -- show owner/name#N           every plan version of an issue, rounds and questions
+//   npm run plans -- start owner/name#N          plan a ready issue now (or continue one after the answers or a review)
 //   npm run plans -- questions [owner/name]      pending questions of the plan task
 //   npm run plans -- answer <id> "<text>"        answer a question (once); the plan continues
 //   npm run plans -- abandon owner/name#N        stop a plan without pull request: back to ready
@@ -14,13 +16,15 @@ import { createPool, type Pool } from '../db/pool.ts';
 import { GitHubClient } from '../github/client.ts';
 import { loadGitHubConfig } from '../github/config.ts';
 import { findRepository, RepositoryError, type RepositoryRow } from '../github/repos.ts';
-import { type PlanDeps, type PlanRunResult, planIssue, requestPlan } from '../workflow/plan.ts';
+import { listPlans, type PlanDeps, type PlanRunResult, planIssue, plansOfIssue, requestPlan } from '../workflow/plan.ts';
 import { abandonPlan } from '../workflow/plan-publish.ts';
-import { answerQuestion, pendingQuestions } from '../workflow/questions.ts';
+import { answerQuestion, pendingQuestions, questionsOfPlan } from '../workflow/questions.ts';
 import { workflowState } from '../workflow/transition.ts';
 import { printable } from './printable.ts';
 
-const USAGE = `usage: plans start <owner/name#N>
+const USAGE = `usage: plans list [owner/name]
+       plans show <owner/name#N>
+       plans start <owner/name#N>
        plans questions [owner/name]
        plans answer <id> "<text>"
        plans abandon <owner/name#N>`;
@@ -50,6 +54,8 @@ export function describePlanRun(n: number, r: PlanRunResult): string {
       return `#${n}: the plan waits for the operator: questions ${r.questions.join(', ')} (US$ ${r.costUsd.toFixed(4)}); see plans questions`;
     case 'cancelled':
       return `#${n}: plan written but not published (${r.reason}); run ${r.runId}`;
+    case 'revised':
+      return `#${n}: plan revised in PR #${r.prNumber}, review round ${r.round} (US$ ${r.costUsd.toFixed(4)}, run ${r.runId})`;
   }
 }
 
@@ -67,6 +73,44 @@ export async function runPlansCli(deps: PlansCliDeps, args: string[]): Promise<v
       const row = await repoOf(repo);
       if ((await workflowState(pool, row.id, number)) === 'ready') await requestPlan(pool, row, number, 'operator');
       print(describePlanRun(number, await planIssue(deps.plan(), { repo: row, number, trigger: 'manual', actor: 'operator' })));
+      return;
+    }
+    case 'list': {
+      const row = target ? await findRepository(pool, target) : undefined;
+      const plans = await listPlans(pool, row?.id);
+      if (!plans.length) print('No plans in progress.');
+      for (const p of plans) {
+        const pr = p.plan.pr_number ? `PR #${p.plan.pr_number}` : 'no PR';
+        const flag = p.plan.needs_human ? ` NEEDS YOU (${p.plan.needs_human_reason})` : '';
+        print(
+          `${p.repo}#${p.number} v${p.plan.version} ${p.plan.state}, ${pr}, rounds ${p.plan.rounds}, issue ${p.issueState ?? '?'}${flag}: ${printable(p.title ?? '', 80)}`,
+        );
+        print(`  branch ${p.plan.branch}`);
+        print(`  next: ${p.next}`);
+      }
+      return;
+    }
+    case 'show': {
+      const { repo, number } = parseIssueRef(target);
+      const row = await findRepository(pool, repo);
+      const versions = await plansOfIssue(pool, row.id, number);
+      print(`${row.owner}/${row.name}#${number}: issue ${await workflowState(pool, row.id, number)}`);
+      if (!versions.length) print('  no plans');
+      for (const v of versions) {
+        print(
+          `v${v.version} ${v.state}${v.needs_human ? ` NEEDS YOU (${v.needs_human_reason})` : ''}: branch ${v.branch}, ${v.pr_number ? `PR #${v.pr_number}` : 'no PR'}`,
+        );
+        print(
+          `  review rounds ${v.rounds}, question rounds ${v.question_rounds}, gate failures ${v.gate_failures}, round failures ${v.revision_failures}`,
+        );
+        if (v.revision_review_id) print(`  review round requested by review ${v.revision_review_id}`);
+        if (v.merge_commit_sha)
+          print(`  merged as ${v.merge_commit_sha.slice(0, 12)}${v.merged_by ? ` by ${printable(v.merged_by, 40)}` : ''}`);
+        for (const q of await questionsOfPlan(pool, v.id)) {
+          print(`  [${q.id}] round ${q.round} ${q.state}: ${printable(q.question, 200)}`);
+          if (q.answer) print(`    answer: ${printable(q.answer, 200)}`);
+        }
+      }
       return;
     }
     case 'questions': {

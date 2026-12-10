@@ -12,7 +12,7 @@ import { mask } from '../agent/masking.ts';
 import type { Pool } from '../db/pool.ts';
 import { type GitHubClient, GitHubError, MAX_PLAN_BYTES } from '../github/client.ts';
 import { checkProtection, type RepositoryRow } from '../github/repos.ts';
-import { buildPlanOpenedComment, buildPlanPullRequest } from './comment.ts';
+import { buildPlanOpenedComment, buildPlanPullRequest, buildPlanRevisedComment } from './comment.ts';
 import { assertWritable, type TransitionResult, transition, WorkflowError, workflowState } from './transition.ts';
 
 export type PlanState = 'drafting' | 'waiting_operator' | 'open' | 'approved' | 'closed' | 'superseded';
@@ -40,6 +40,13 @@ export interface PlanRow {
   question_rounds: number;
   merge_commit_sha: string | null;
   approved_blob_sha: string | null;
+  merged_by: string | null;
+  pr_checked_at: Date | null;
+  last_review_id: string | null;
+  seen_head_sha: string | null;
+  revision_review_id: string | null;
+  revision_requested_at: Date | null;
+  revision_failures: number;
 }
 
 /** Slug of the branch and file: 3 to 40 of [a-z0-9-], from the issue title (ASCII only). */
@@ -384,4 +391,113 @@ export async function announcePlanReview(
     reason: `plan pull request #${prNumber} opened`,
     comment: buildPlanOpenedComment(prNumber),
   });
+}
+
+/** Review rounds the Factory does on one plan pull request (RQ-19). */
+export const MAX_REVIEW_ROUNDS = 3;
+
+export type RevisionResult =
+  | { status: 'revised'; prNumber: number; round: number; commit: string; transition: TransitionResult }
+  | { status: 'cancelled'; reason: string; editedInPr?: boolean };
+
+/**
+ * A review round (RQ-18): commits the new version of the plan to the same branch and pull request,
+ * then comments on the issue (same-state transition). Refused when the branch or the plan file
+ * changed since the Factory's last commit (a human edit is never overwritten, R-5), when the
+ * pull request is no longer open, or after the last round.
+ */
+export async function publishRevision(
+  pool: Pool,
+  client: GitHubClient,
+  repo: RepositoryRow,
+  number: number,
+  document: string,
+  opts: { runId: string; reviewId: string },
+): Promise<RevisionResult> {
+  if (document.trim() === '' || Buffer.byteLength(document) > MAX_PLAN_BYTES)
+    throw new WorkflowError('the plan document is empty or too large');
+  await assertPlanWritable(pool, client, repo, number);
+  const first = await livePlan(pool, repo.id, number);
+  if (first?.state !== 'open') throw new WorkflowError(`#${number} has no plan pull request open`);
+  const full = `${repo.owner}/${repo.name}`;
+  const audit = (action: string, details: Record<string, unknown>) =>
+    recordAudit(pool, { actor: 'system', action, repo: full, subject: `#${number}`, runId: opts.runId, details });
+
+  const done = await withPlanLock(
+    pool,
+    first.id,
+    async (): Promise<RevisionResult | { status: 'committed'; pr: number; round: number; commit: string }> => {
+      const plan = await livePlan(pool, repo.id, number);
+      if (!plan || plan.id !== first.id || plan.state !== 'open') return { status: 'cancelled', reason: 'the plan changed' };
+      if (plan.needs_human) return { status: 'cancelled', reason: 'the plan waits for the operator' };
+      if (plan.revision_review_id !== opts.reviewId) return { status: 'cancelled', reason: 'no round requested by this review' };
+      if (plan.rounds >= MAX_REVIEW_ROUNDS) return { status: 'cancelled', reason: 'no review rounds left' };
+      const state = await workflowState(pool, repo.id, number);
+      if (state !== 'plan_review') return { status: 'cancelled', reason: `the issue is ${state}` };
+      const prNumber = plan.pr_number as number;
+      if (!plan.head_sha || !plan.blob_sha) return { status: 'cancelled', reason: 'the plan was never committed' };
+
+      const pr = await client.getPullRequest(repo.installation_id, repo.owner, repo.name, prNumber);
+      if (pr.state !== 'open') return { status: 'cancelled', reason: 'the plan pull request is not open' };
+      if (pr.head.ref !== plan.branch || pr.base.ref !== plan.base_branch)
+        return { status: 'cancelled', reason: 'the pull request changed' };
+      // Only over the Factory's own last commit and blob: anything else is a human edit.
+      const head = await branchHead(client, repo, plan.branch);
+      const file =
+        head === plan.head_sha ? await client.getFileContents(repo.installation_id, repo.owner, repo.name, plan.path, plan.branch) : null;
+      if (head !== plan.head_sha || file?.sha !== plan.blob_sha) {
+        await audit('workflow.plan.revision_blocked', { planId: plan.id, pr: prNumber, reason: 'edited_in_pr', head });
+        return { status: 'cancelled', reason: 'the plan branch changed outside the Factory', editedInPr: true };
+      }
+
+      const round = plan.rounds + 1;
+      try {
+        const put = await client.putFileContents(repo.installation_id, repo.owner, repo.name, {
+          path: plan.path,
+          branch: plan.branch,
+          content: document,
+          message: `docs: plan for #${number}, review round ${round}`,
+          sha: plan.blob_sha,
+        });
+        await pool.query(
+          `UPDATE plans SET head_sha = $2, blob_sha = $3, seen_head_sha = $2, last_run_id = $4, rounds = $5,
+           last_review_id = GREATEST(coalesce(last_review_id, 0), $6::bigint), revision_review_id = NULL,
+           revision_requested_at = NULL, revision_failures = 0, updated_at = now()
+         WHERE id = $1`,
+          [plan.id, put.commitSha, put.blobSha, opts.runId, round, opts.reviewId],
+        );
+        await audit('github.write.file_committed', {
+          planId: plan.id,
+          path: plan.path,
+          commit: put.commitSha,
+          bytes: Buffer.byteLength(document),
+          round,
+          review: opts.reviewId,
+        });
+        return { status: 'committed', pr: prNumber, round, commit: put.commitSha };
+      } catch (e) {
+        if (e instanceof GitHubError && e.status === 409) {
+          await audit('workflow.plan.revision_blocked', { planId: plan.id, pr: prNumber, reason: 'edited_in_pr', status: 409 });
+          return { status: 'cancelled', reason: 'the plan file changed outside the Factory', editedInPr: true };
+        }
+        await audit('workflow.plan.publish_failed', { planId: plan.id, round, error: mask((e as Error).message).slice(0, 500) }).catch(
+          () => {},
+        );
+        throw e;
+      }
+    },
+  );
+  if (done.status !== 'committed') return done;
+
+  // The issue keeps plan_review; the comment says a new version is in the pull request.
+  const t = await transition(pool, client, {
+    repo,
+    number,
+    from: 'plan_review',
+    to: 'plan_review',
+    actor: 'system',
+    reason: `plan pull request #${done.pr} revised, review round ${done.round}`,
+    comment: buildPlanRevisedComment(done.pr, done.round, MAX_REVIEW_ROUNDS),
+  });
+  return { status: 'revised', prNumber: done.pr, round: done.round, commit: done.commit, transition: t };
 }

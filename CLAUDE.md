@@ -37,11 +37,11 @@ server/                 API (Fastify) + worker (pg-boss) + migrações. TypeScri
     comment.ts          monta e saneia todo texto publicado (o modelo nunca escreve o comentário)
     sensitivity.ts      regras determinísticas de sensibilidade (só humano desmarca)
     gate.ts             portão 1: ready, needs-info, reject, unmark-sensitive
-    plan.ts             execução do plano: reserva com lease, task plan/plan_large no checkout, perguntas, falhas, candidatos do job
+    plan.ts             execução do plano: reserva com lease, task plan/plan_large no checkout, perguntas, rodadas de revisão, falhas, candidatos do job, `plans list`
     plan-document.ts    monta e saneia o documento do plano a partir dos campos do modelo (fechado em falha)
     questions.ts        perguntas ao operador (ask_operator): registro, resposta, lembrete 24 h, expiração 48 h -> needs_info
-    plan-publish.ts     ÚNICO lugar que escreve o plano no GitHub (branch, arquivo, PR); recusa sem ruleset de PR
-    plan-gate.ts        portão 2: merge do FACTORY_OWNER, só com o arquivo do plano -> plan_approved; fechado sem merge -> ready
+    plan-publish.ts     ÚNICO lugar que escreve o plano no GitHub (branch, arquivo, PR, nova versão no mesmo PR só sobre o último blob do Factory); recusa sem ruleset de PR
+    plan-gate.ts        portão 2: merge do FACTORY_OWNER, só com o arquivo do plano -> plan_approved; fechado sem merge -> ready; PR aberto: arquivos e commits alheios, *changes requested* de revisor confiável -> rodada (até 3)
     priority.ts         priorização diária por código (sem IA): pontuação com motivo por critério, faixas P0–P3, bloqueios, parada
   src/cli/              linha de comando até existir a interface: repos.ts, issues.ts (triagem e portões 1 e 2), plans.ts (plano e perguntas), triage-smoke.ts, plan-smoke.ts
   src/db/               pool (com a barreira de testes), migrador, CLI de migração, migrations/NNNN_nome.sql
@@ -96,7 +96,7 @@ spikes/sdk-permissions/ registro histórico do spike de permissões (RESULTS.md)
 | `npm run github:smoke [-- owner/name]` | lê a App real (instalações, um repositório, ETag/304); precisa de `GITHUB_APP_ID` e da chave |
 | `npm run repos -- list \| discover \| enable owner/name \| disable owner/name \| set owner/name auto-reorder on\|off \| set owner/name plan-language en\|pt-BR` | cadastro de repositórios |
 | `npm run issues -- list \| triage \| triage-backlog \| ready [--no-plan] \| needs-info \| reject \| unmark-sensitive` | triagem e portão 1 (`ready` pede o plano) |
-| `npm run plans -- start owner/name#N \| questions [owner/name] \| answer <id> "texto" \| abandon owner/name#N` | plano: rodar agora, perguntas da IA e respostas, desistir |
+| `npm run plans -- list [owner/name] \| show owner/name#N \| start owner/name#N \| questions [owner/name] \| answer <id> "texto" \| abandon owner/name#N` | planos em andamento (o que esperam), rodar agora, perguntas da IA e respostas, desistir |
 | `npm run issues -- prioritize owner/name [--confirm] \| queue owner/name` | priorização (fila com o motivo de cada critério) |
 | `npm run issues -- plan-approve owner/name#N` | portão 2 pelo operador: aceita merge feito por outra pessoa ou retoma um plano parado |
 | `npm run triage:smoke -- owner/name#N [--runs 2]` | triagem real sem publicar nada (custo e cache); precisa da App e da chave da Anthropic |

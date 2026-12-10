@@ -154,9 +154,19 @@ Com o plano pronto, o Factory cria a branch `factory/plan-<N>-<slug>` a partir d
 
 - **Aprovar** o plano é fazer o **merge** do PR (portão 2). O Factory nunca faz merge; ele percebe o merge em até 5 minutos, marca `factory:plan-approved` e guarda o commit do merge e o plano como foi aprovado (edições no arquivo do plano feitas no PR valem).
 - Só vale como aprovação o merge feito pelo `FACTORY_OWNER`. Se outra pessoa fizer o merge, o plano fica esperando você: confira e confirme com `issues plan-approve seu-usuario/seu-repositorio#N`.
-- Um PR de plano que mude **qualquer outro arquivo** além do plano nunca é aprovado, nem com `plan-approve`: alguém pôs código na branch do plano. O motivo fica na auditoria.
+- **Pedir mudanças** é revisar o PR com **Request changes**. Em até 5 minutos o Factory percebe, roda a IA de novo com o plano atual, o texto da revisão e os comentários de linha, e grava a nova versão **no mesmo PR**; um comentário na issue diz a rodada ("round 1 of 3"). São no máximo **3 rodadas**; depois disso, quem continua é você: edite o plano no PR e faça o merge, ou feche o PR.
+- Só contam revisões de quem tem acesso ao repositório (dono, membro ou colaborador), feitas sobre a última versão do Factory. Revisões de bots, de outras pessoas ou de versões antigas são ignoradas (e registradas). O texto das revisões nunca é publicado de volta.
+- Pode editar o plano direto no PR: o merge aprova o plano como ficou. Mas, depois de uma edição sua, o Factory não sobrescreve o arquivo: um *Request changes* seguinte deixa o plano esperando você.
+- Um PR de plano que mude **qualquer outro arquivo** além do plano nunca é aprovado, nem com `plan-approve`: alguém pôs código na branch do plano. O Factory avisa já com o PR aberto, antes do merge.
 - Se o portão falhar 5 vezes seguidas no mesmo plano (GitHub fora do ar, rótulos mexidos), ele para de tentar e o plano espera você; `plan-approve` tenta de novo.
 - **Descartar** é fechar o PR sem merge: a issue volta para `factory:ready`, e um novo plano usa outra branch (`...-v2`).
+
+Para ver os planos em andamento, o que cada um espera e o comando que o destrava:
+```bash
+docker compose run --rm worker node server/src/cli/plans.ts list
+docker compose run --rm worker node server/src/cli/plans.ts show seu-usuario/seu-repositorio#N
+```
+Os que dependem de você aparecem primeiro, marcados `NEEDS YOU`.
 - O Factory só escreve planos em repositório cuja branch padrão exige PR (passo 7 de "Conectar o GitHub"); sem isso, recusa e registra a recusa.
 
 

@@ -151,4 +151,10 @@ describe('plan 005 RQ-11: plan document', () => {
     assert.throws(() => assertDocField('x', 'fixes #12', new Set()), /issue reference/);
     assert.doesNotThrow(() => assertDocField('x', 'a \\<b\\>', new Set()));
   });
+
+  test('RQ-18: a review round is named in the note; a bad round is left out', () => {
+    assert.match(buildPlanDocument(planOutput(), { ...META, round: 2 }), /plan version 1, review round 2\./);
+    assert.doesNotMatch(buildPlanDocument(planOutput(), { ...META, round: -1 }), /review round/);
+    assert.doesNotMatch(buildPlanDocument(planOutput(), META), /review round/);
+  });
 });

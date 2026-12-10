@@ -1,6 +1,6 @@
-// workflow.plans (plan 005, RQ-5): every few minutes, gate 2 for the enabled repositories with an
-// open plan pull request. Reads only the PRs the poll saw closed, so it costs no quota while
-// plans wait for review.
+// workflow.plans (plan 005, RQ-5, RQ-18): every few minutes, gate 2 for the enabled repositories
+// with an open plan pull request. Reads a PR only when the poll saw it change (or hourly), so it
+// costs little quota while plans wait for review.
 
 import type pino from 'pino';
 import type { Pool } from '../db/pool.ts';
@@ -27,7 +27,7 @@ export async function runPlanGate(pool: Pool, client: GitHubClient, owner: strin
     try {
       for (const o of await checkPlanReviews(pool, client, repo, { owner })) {
         if (o.result === 'open') continue;
-        if (o.result === 'approved' || o.result === 'closed' || o.result === 'announced') changed++;
+        if (o.result === 'approved' || o.result === 'closed' || o.result === 'announced' || o.result === 'revision_requested') changed++;
         const level = o.result === 'error' || o.result === 'needs_human' || o.result === 'pending' ? 'warn' : 'info';
         log[level]({ ...where, ...o }, 'plan gate');
       }

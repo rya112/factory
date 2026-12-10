@@ -50,6 +50,8 @@ export interface PlanMeta {
   promptVersion: number;
   /** Version of the plan for this issue (1, 2...). */
   version: number;
+  /** Review round this document answers (1 to 3); absent for the first draft. */
+  round?: number;
   language: PlanLanguage;
   /** Issue numbers the document may reference with #N (the issue itself and the known issues). */
   knownIssues: ReadonlySet<number>;
@@ -240,12 +242,13 @@ export function buildPlanDocument(out: PlanOutput, meta: PlanMeta): string {
   requireText('security', security);
 
   const title = line('title', meta.issueTitle, 120).replace(/#/g, '');
+  const round = meta.round !== undefined && Number.isSafeInteger(meta.round) && meta.round > 0 && meta.round < 100 ? meta.round : 0;
   const parts: string[] = [
     `# ${h.title} #${meta.number}${title ? `: ${title}` : ''}`,
     '',
     '> [!NOTE]',
     `> ${h.note}`,
-    `> Task \`${meta.taskId}\` v${meta.promptVersion}, run \`${meta.runId}\`, plan version ${meta.version}.`,
+    `> Task \`${meta.taskId}\` v${meta.promptVersion}, run \`${meta.runId}\`, plan version ${meta.version}${round ? `, review round ${round}` : ''}.`,
     '',
     `## ${h.summary}`,
     '',

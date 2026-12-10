@@ -19,7 +19,18 @@ import { GitHubClient } from '../../src/github/client.ts';
 import { discover, enableRepository, findRepository } from '../../src/github/repos.ts';
 import { pollRepository } from '../../src/github/sync.ts';
 import { markReady } from '../../src/workflow/gate.ts';
-import { MAX_PLAN_FAILURES, type PlanDeps, planCandidates, planIssue, planTaskFor, setPlanLanguage } from '../../src/workflow/plan.ts';
+import {
+  listPlans,
+  MAX_PLAN_FAILURES,
+  type PlanDeps,
+  type PlanTrigger,
+  planCandidates,
+  planIssue,
+  planTaskFor,
+  setPlanLanguage,
+} from '../../src/workflow/plan.ts';
+import { checkPlanReviews } from '../../src/workflow/plan-gate.ts';
+import { MAX_REVIEW_ROUNDS } from '../../src/workflow/plan-publish.ts';
 import { answerQuestion, MAX_QUESTION_ROUNDS, pendingQuestions, processDueQuestions } from '../../src/workflow/questions.ts';
 import { WorkflowError, workflowState } from '../../src/workflow/transition.ts';
 import { type FakeGitHub, type FakeIssue, startFakeGitHub } from '../github/support/fake-github.ts';
@@ -65,7 +76,7 @@ async function audit(action: string) {
     (r) => r.details,
   );
 }
-const plan = async (n = 1, trigger: 'requested' | 'answered' | 'manual' = 'requested') =>
+const plan = async (n = 1, trigger: PlanTrigger = 'requested') =>
   planIssue(deps(), { repo: await repo(), number: n, trigger, actor: 'system' });
 
 describe('plan 005 PR 2: the plan run', { skip: skipWithoutDb }, () => {
@@ -321,5 +332,219 @@ describe('plan 005 PR 2: the plan run', { skip: skipWithoutDb }, () => {
     script = () => ({ output: planOutput() });
     await cli('start', 'acme/api#1');
     assert.match(lines.at(-1) ?? '', /#1: plan published in PR #\d+/);
+  });
+
+  describe('PR 3: review rounds of gate 2 (RQ-18 to RQ-20, #30)', () => {
+    const OWNER = 'alice';
+    const PATH = 'docs/plans/1-export-reports-as-csv.md';
+    const BRANCH = 'factory/plan-1-export-reports-as-csv';
+    const fakeRepo = () => gh.repo('acme', 'api');
+    const pull = () => fakeRepo().pulls?.find((p) => p.head === BRANCH) as NonNullable<ReturnType<typeof fakeRepo>['pulls']>[number];
+    const planRow = async () => (await db.pool.query('SELECT * FROM plans WHERE number = 1 ORDER BY id DESC LIMIT 1')).rows[0];
+    let reviewId = 100;
+
+    async function published() {
+      const r = await plan();
+      assert.equal(r.status, 'published', JSON.stringify(r));
+      return r as Extract<typeof r, { status: 'published' }>;
+    }
+    /** Gate 2 as the job runs it, forcing a read of the open PR. */
+    async function gate() {
+      await db.pool.query('UPDATE plans SET pr_checked_at = NULL');
+      return (await checkPlanReviews(db.pool, client, await repo(), { owner: OWNER })).map((o) => o.result);
+    }
+    function review(o: { state?: string; body?: string; association?: string; bot?: boolean; commit?: string } = {}) {
+      const id = ++reviewId;
+      const p = pull();
+      p.reviews = [
+        ...(p.reviews ?? []),
+        {
+          id,
+          state: o.state ?? 'CHANGES_REQUESTED',
+          body: o.body ?? 'Please also export the totals row.',
+          author_association: o.association ?? 'COLLABORATOR',
+          user: o.bot ? { login: 'ci[bot]', type: 'Bot' } : { login: 'bob', type: 'User' },
+          ...(o.commit ? { commit_id: o.commit } : {}),
+        },
+      ];
+      return id;
+    }
+    /** A commit on the plan branch made outside the Factory. */
+    function humanCommit(path: string, content: string) {
+      const r = fakeRepo();
+      r.files ??= {};
+      r.files[BRANCH] = { ...(r.files[BRANCH] ?? {}), [path]: { content, sha: 'e'.repeat(40) } };
+      r.branches ??= {};
+      r.branches[BRANCH] = 'f'.repeat(40);
+    }
+
+    test('RQ-18: changes requested by a collaborator -> a round in the same PR, with the plan and the review as data', async () => {
+      const pub = await published();
+      const before = await planRow();
+      const id = review();
+      pull().reviewComments = [{ id: 1, review: id, path: PATH, line: 3, body: 'Totals at the bottom.' }];
+      // The poll sees the PR changed: gate 2 reads it.
+      const pr = issue(pub.prNumber);
+      pr.updated_at = new Date(Date.now() + 1000).toISOString();
+      await pollRepository(db.pool, client, await repo());
+      assert.deepEqual(
+        (await checkPlanReviews(db.pool, client, await repo(), { owner: OWNER })).map((o) => o.result),
+        ['revision_requested'],
+      );
+      assert.equal((await planRow()).revision_review_id, String(id));
+      assert.deepEqual(await planCandidates(db.pool, 5), [{ repositoryId: 1, number: 1, trigger: 'revision' }]);
+
+      script = () => ({ output: planOutput({ summary: 'Add CSV export with a totals row.' }) });
+      const r = await plan(1, 'revision');
+      assert.equal(r.status, 'revised', JSON.stringify(r));
+      const req = engine.requests[0];
+      assert.equal(req?.operatorQuestions, undefined, 'no questions in a review round');
+      const prompt = req?.userPrompt ?? '';
+      assert.match(prompt, /<data name="review">\nReview by bob \(COLLABORATOR\), changes requested:\nPlease also export the totals row\./);
+      assert.match(prompt, /- docs\/plans\/1-export-reports-as-csv\.md:3: Totals at the bottom\./);
+      assert.match(prompt, /<data name="current_plan">\n# Plan for #1/);
+      assert.match(prompt, /<data name="round">\n1 of 3/);
+
+      const after = await planRow();
+      assert.equal(after.state, 'open');
+      assert.equal(after.rounds, 1);
+      assert.equal(after.pr_number, before.pr_number, 'same PR');
+      assert.notEqual(after.blob_sha, before.blob_sha);
+      assert.equal(after.revision_review_id, null);
+      assert.equal(Number(after.last_review_id), id);
+      assert.match(fakeRepo().files?.[BRANCH]?.[PATH]?.content ?? '', /review round 1[\s\S]*totals row/);
+      assert.equal(await workflowState(db.pool, 1, 1), 'plan_review');
+      const comment = issue(1).comments?.at(-1)?.body ?? '';
+      assert.match(comment, new RegExp(`#${pub.prNumber} was revised after the review, round 1 of 3`));
+      assert.ok(!JSON.stringify(gh.calls.filter((c) => c.method !== 'GET')).includes('totals row.'), 'the review is never published back');
+      // The same review never starts another round.
+      assert.deepEqual(await gate(), ['open']);
+    });
+
+    test('RQ-20: bots, non-collaborators and reviews of an older version are ignored', async () => {
+      await published();
+      review({ bot: true });
+      review({ association: 'CONTRIBUTOR' });
+      review({ commit: 'a'.repeat(40) });
+      review({ state: 'COMMENTED' });
+      review({ state: 'APPROVED' });
+      assert.deepEqual(await gate(), ['open']);
+      assert.deepEqual(
+        (await audit('workflow.plan.review_ignored')).map((d) => d.reason),
+        ['bot', 'untrusted', 'stale'],
+      );
+      assert.equal((await planRow()).revision_review_id, null);
+      assert.deepEqual(await planCandidates(db.pool, 5), [{ repositoryId: 1, number: 3, trigger: 'requested' }]);
+    });
+
+    test('RQ-19: after the last round, a new request leaves the plan to a human; plans list says so', async () => {
+      await published();
+      await db.pool.query('UPDATE plans SET rounds = $1', [MAX_REVIEW_ROUNDS]);
+      review();
+      assert.deepEqual(await gate(), ['needs_human']);
+      const p = await planRow();
+      assert.equal(p.needs_human_reason, 'max_rounds');
+      assert.equal(p.state, 'open');
+      const [listed] = await listPlans(db.pool, 1);
+      assert.equal(listed?.plan.needs_human, true);
+      assert.match(listed?.next ?? '', /no review rounds left/);
+      assert.deepEqual(await planCandidates(db.pool, 5), [{ repositoryId: 1, number: 3, trigger: 'requested' }]);
+    });
+
+    test('#30: a file besides the plan in the open PR -> needs_human before anyone merges', async () => {
+      await published();
+      humanCommit('src/backdoor.ts', 'export {};');
+      assert.deepEqual(await gate(), ['needs_human']);
+      assert.equal((await planRow()).needs_human_reason, 'unexpected_files');
+      assert.equal((await audit('workflow.plan.needs_human'))[0]?.open, true);
+    });
+
+    test('R-5, #30: a human edit of the plan is recorded once; a review over it is left to a human', async () => {
+      await published();
+      humanCommit(PATH, '# edited by a human\n');
+      assert.deepEqual(await gate(), ['open']);
+      assert.deepEqual(await gate(), ['open']);
+      assert.equal((await audit('workflow.plan.edited_in_pr')).length, 1);
+      review();
+      assert.deepEqual(await gate(), ['needs_human']);
+      assert.equal((await planRow()).needs_human_reason, 'edited_in_pr');
+      assert.equal(engine?.requests.length ?? 0, 1, 'no round ran');
+    });
+
+    test('R-5: a human edit between the request and the round cancels it; nothing is overwritten', async () => {
+      await published();
+      review();
+      assert.deepEqual(await gate(), ['revision_requested']);
+      humanCommit(PATH, '# edited by a human\n');
+      const r = await plan(1, 'revision');
+      assert.equal(r.status, 'skipped', JSON.stringify(r));
+      assert.equal(engine.requests.length, 0, 'no model run over a human edit');
+      assert.equal(fakeRepo().files?.[BRANCH]?.[PATH]?.content, '# edited by a human\n');
+      const p = await planRow();
+      assert.equal(p.needs_human_reason, 'edited_in_pr');
+      assert.equal(p.rounds, 0);
+    });
+
+    test('R-5: a human edit while the round runs: the commit is refused, nothing is overwritten', async () => {
+      await published();
+      review();
+      assert.deepEqual(await gate(), ['revision_requested']);
+      script = () => {
+        humanCommit(PATH, '# edited during the run\n');
+        return { output: planOutput() };
+      };
+      const r = await plan(1, 'revision');
+      assert.equal(r.status, 'cancelled', JSON.stringify(r));
+      assert.equal(fakeRepo().files?.[BRANCH]?.[PATH]?.content, '# edited during the run\n');
+      const p = await planRow();
+      assert.equal(p.needs_human_reason, 'edited_in_pr');
+      assert.equal(p.rounds, 0);
+      assert.equal((await audit('workflow.plan.revision_blocked'))[0]?.reason, 'edited_in_pr');
+    });
+
+    test('a round that keeps failing, or cannot be planned, is left to a human', async () => {
+      await published();
+      review();
+      await gate();
+      script = () => ({ status: 'error', error: 'model exploded' });
+      for (let i = 1; i <= MAX_PLAN_FAILURES; i++) {
+        await db.pool.query('UPDATE plans SET last_revision_attempt_at = NULL');
+        assert.equal((await plan(1, 'revision')).status, 'failed');
+      }
+      const p = await planRow();
+      assert.equal(p.needs_human_reason, 'revision_failed');
+      assert.equal(p.rounds, 0);
+      assert.equal(await workflowState(db.pool, 1, 1), 'plan_review', 'the PR stays for the human');
+
+      await db.pool.query('UPDATE plans SET needs_human = false, needs_human_reason = NULL, revision_failures = 0');
+      review();
+      await gate();
+      script = () => ({ output: planOutput({ status: 'cannot_plan', cannotPlanReason: 'The review contradicts the issue.' }) });
+      assert.equal((await plan(1, 'revision')).status, 'failed');
+      assert.equal((await planRow()).needs_human_reason, 'revision_failed');
+    });
+
+    test('CLI: plans list and show', async () => {
+      const lines: string[] = [];
+      const cli = (...args: string[]) => runPlansCli({ pool: db.pool, client, plan: deps, print: (l) => lines.push(l) }, args);
+      await cli('list');
+      assert.deepEqual(lines, ['No plans in progress.']);
+      const pub = await published();
+      review();
+      await gate();
+      lines.length = 0;
+      await cli('list', 'acme/api');
+      assert.match(
+        lines[0] ?? '',
+        new RegExp(`^acme/api#1 v1 open, PR #${pub.prNumber}, rounds 0, issue plan_review: Export reports as CSV`),
+      );
+      assert.equal(lines[1], `  branch ${BRANCH}`);
+      assert.equal(lines[2], '  next: review round 1 of 3 queued');
+      lines.length = 0;
+      await cli('show', 'acme/api#1');
+      assert.equal(lines[0], 'acme/api#1: issue plan_review');
+      assert.match(lines[1] ?? '', new RegExp(`^v1 open: branch ${BRANCH}, PR #${pub.prNumber}`));
+      assert.ok(lines.some((l) => /review round requested by review \d+/.test(l)));
+    });
   });
 });
