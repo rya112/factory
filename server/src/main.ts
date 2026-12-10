@@ -4,16 +4,25 @@
 import { loadConfig } from './config/config.ts';
 import { assertSchemaCurrent } from './db/migrator.ts';
 import { createPool } from './db/pool.ts';
-import { loadGitHubWebhookConfig } from './github/config.ts';
+import { loadGitHubLoginConfig, loadGitHubWebhookConfig } from './github/config.ts';
 import { buildApp } from './http/app.ts';
 
 async function start(): Promise<void> {
   const config = loadConfig();
   const githubWebhook = loadGitHubWebhookConfig();
+  const githubLogin = loadGitHubLoginConfig(config.allowedOrigins);
   const pool = createPool(config.databaseUrl, { applicationName: 'factory-app' });
   await assertSchemaCurrent(pool);
-  const { app } = await buildApp({ config, pool, githubWebhook });
-  app.log.info({ githubWebhook: githubWebhook ? 'enabled' : 'disabled (GITHUB_WEBHOOK_SECRET not set)' }, 'app configured');
+  const { app } = await buildApp({ config, pool, githubWebhook, githubLogin });
+  app.log.info(
+    {
+      githubWebhook: githubWebhook ? 'enabled' : 'disabled (GITHUB_WEBHOOK_SECRET not set)',
+      login: githubLogin
+        ? `enabled (callback ${githubLogin.callbackUrl})`
+        : 'disabled (GITHUB_APP_CLIENT_ID not set): every private route answers 401',
+    },
+    'app configured',
+  );
 
   const shutdown = async (signal: string) => {
     app.log.info({ signal }, 'shutting down');

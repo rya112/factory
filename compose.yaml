@@ -50,6 +50,9 @@ services:
       <<: *app-env
       ANTHROPIC_API_KEY: ""
     ports: ["127.0.0.1:${FACTORY_PORT:-8080}:8080"]
+    # Client secret of the App for the login (plan 006): only the app sees ./secrets-login, read-only.
+    # The App private key (./secrets) never reaches this container.
+    volumes: ["./secrets-login:/run/factory-login:ro"]
     networks: [backend, egress]
     depends_on:
       migrate: { condition: service_completed_successfully }

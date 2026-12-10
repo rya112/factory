@@ -82,6 +82,8 @@ export const OPERATIONS = {
   listPullRequestReviews: { method: 'GET', path: '/repos/{owner}/{repo}/pulls/{pull_number}/reviews', auth: 'installation' },
   listReviewComments: { method: 'GET', path: '/repos/{owner}/{repo}/pulls/{pull_number}/comments', auth: 'installation' },
   listPullRequestFiles: { method: 'GET', path: '/repos/{owner}/{repo}/pulls/{pull_number}/files', auth: 'installation' },
+  // The operator's real permission in a repository (plan 006, RQ-5): metadata read only.
+  getCollaboratorPermission: { method: 'GET', path: '/repos/{owner}/{repo}/collaborators/{username}/permission', auth: 'installation' },
   // ...and the only writes of code-hosting content: a plan branch, the plan file on it, the PR.
   createBranchRef: { method: 'POST', path: '/repos/{owner}/{repo}/git/refs', auth: 'installation', write: 'plan' },
   putFileContents: { method: 'PUT', path: '/repos/{owner}/{repo}/contents/{plan_path}', auth: 'installation', write: 'plan' },
@@ -89,6 +91,10 @@ export const OPERATIONS = {
 } as const satisfies Record<string, { method: 'GET' | 'POST' | 'PUT' | 'DELETE'; path: string; auth: Auth; write?: 'issues' | 'plan' }>;
 
 export type OperationName = keyof typeof OPERATIONS;
+
+/** Roles of a user in a repository, from least to most (plan 006, RQ-5). */
+export const REPO_ROLES = ['none', 'read', 'triage', 'write', 'maintain', 'admin'] as const;
+export type RepoRole = (typeof REPO_ROLES)[number];
 
 export class GitHubError extends Error {
   readonly status: number;
@@ -535,6 +541,26 @@ export class GitHubClient {
       (d) => d as PullRequestFile[],
       MAX_LIST_PAGES,
     );
+  }
+
+  /**
+   * Role of a user in a repository: admin, maintain, write, triage, read, or none when the user
+   * has no access (404). A custom role counts as its base permission.
+   */
+  async getCollaboratorPermission(installationId: number, owner: string, repo: string, username: string): Promise<RepoRole> {
+    try {
+      const d = (await this.#call('getCollaboratorPermission', { installationId, params: { owner, repo, username } })).data as {
+        permission?: unknown;
+        role_name?: unknown;
+      };
+      if (typeof d.role_name === 'string' && (REPO_ROLES as readonly string[]).includes(d.role_name)) return d.role_name as RepoRole;
+      return typeof d.permission === 'string' && (REPO_ROLES as readonly string[]).includes(d.permission)
+        ? (d.permission as RepoRole)
+        : 'none';
+    } catch (e) {
+      if (e instanceof GitHubError && e.status === 404) return 'none';
+      throw e;
+    }
   }
 
   /** Creates a plan branch at a commit. Only factory/plan-* names; never any other branch. */

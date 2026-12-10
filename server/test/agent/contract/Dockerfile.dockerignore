@@ -5,6 +5,7 @@
 .github
 .env*
 secrets
+secrets-login
 *.pem
 docs
 spikes

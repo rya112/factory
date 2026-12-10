@@ -2,12 +2,14 @@
 // polling of enabled repositories (checked every minute; each repository is polled when its
 // interval has passed, RQ-6), webhook deliveries (every minute, RQ-11) and the hourly
 // reconciliation (RQ-13), which waits while the quota is below the reserve (RQ-14). The
-// reconciliation also recreates missing factory:* labels (plan 004, RQ-2).
+// reconciliation also recreates missing factory:* labels (plan 004, RQ-2). Every minute, the
+// operator's permission in the enabled repositories (plan 006, RQ-5).
 
 import type pino from 'pino';
 import type { Pool } from '../db/pool.ts';
 import type { GitHubClient } from '../github/client.ts';
 import { ensureLabels } from '../github/labels.ts';
+import { refreshOperatorPermissions } from '../github/operator-permission.ts';
 import { reconcilableRepositories, reconcileRepository } from '../github/reconcile.ts';
 import { discover } from '../github/repos.ts';
 import { dueRepositories, pollRepository } from '../github/sync.ts';
@@ -21,6 +23,9 @@ export const GITHUB_WEBHOOK_QUEUE = 'github.webhook';
 export const GITHUB_WEBHOOK_CRON = '* * * * *';
 export const GITHUB_RECONCILE_QUEUE = 'github.reconcile';
 export const GITHUB_RECONCILE_CRON = '37 * * * *';
+/** The operator's permission in each enabled repository (plan 006, RQ-5). */
+export const OPERATOR_PERMISSIONS_QUEUE = 'github.operator-permissions';
+export const OPERATOR_PERMISSIONS_CRON = '* * * * *';
 
 export async function runDiscover(pool: Pool, client: GitHubClient, log: pino.Logger): Promise<void> {
   const r = await discover(pool, client);
@@ -64,4 +69,10 @@ export async function runReconcile(pool: Pool, client: GitHubClient, log: pino.L
       log.warn({ repo: `${repo.owner}/${repo.name}`, err: (err as Error).message }, 'github reconcile failed');
     }
   }
+}
+
+export async function runOperatorPermissions(pool: Pool, client: GitHubClient, owner: string, log: pino.Logger): Promise<void> {
+  const r = await refreshOperatorPermissions(pool, client, owner);
+  for (const f of r.failed) log.warn(f, 'operator permission not refreshed');
+  if (r.refreshed) log.debug({ refreshed: r.refreshed }, 'operator permissions refreshed');
 }

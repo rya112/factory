@@ -332,7 +332,7 @@ describe('PgLedger', { skip: skipWithoutDb }, () => {
         [s.runId],
       );
       const purged = await runRetention(db.pool, loadAgentConfig({}).retention);
-      assert.deepEqual(purged, { auditEvents: 1, transcripts: 1, webhookDeliveries: 0 });
+      assert.deepEqual(purged, { auditEvents: 1, transcripts: 1, webhookDeliveries: 0, auth: 0 });
       const actions = (await db.pool.query('SELECT action FROM audit_events ORDER BY id')).rows.map((r) => r.action);
       assert.deepEqual(actions, ['recent', 'retention.purged']);
       const kinds = (await db.pool.query('SELECT kind FROM agent_transcripts')).rows.map((r) => r.kind);

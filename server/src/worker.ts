@@ -22,7 +22,10 @@ import {
   GITHUB_RECONCILE_QUEUE,
   GITHUB_WEBHOOK_CRON,
   GITHUB_WEBHOOK_QUEUE,
+  OPERATOR_PERMISSIONS_CRON,
+  OPERATOR_PERMISSIONS_QUEUE,
   runDiscover,
+  runOperatorPermissions,
   runPoll,
   runReconcile,
   runWebhookDeliveries,
@@ -104,6 +107,13 @@ export async function startWorker(databaseUrl: string, log: pino.Logger, opts: W
     await boss.createQueue(GITHUB_RECONCILE_QUEUE, { policy: 'singleton' });
     await boss.schedule(GITHUB_RECONCILE_QUEUE, GITHUB_RECONCILE_CRON);
     await boss.work(GITHUB_RECONCILE_QUEUE, () => runReconcile(pool, client, log));
+    const owner = opts.owner;
+    if (owner) {
+      // The operator's permission in each repository, for the interface (plan 006, RQ-5).
+      await boss.createQueue(OPERATOR_PERMISSIONS_QUEUE, { policy: 'singleton' });
+      await boss.schedule(OPERATOR_PERMISSIONS_QUEUE, OPERATOR_PERMISSIONS_CRON);
+      await boss.work(OPERATOR_PERMISSIONS_QUEUE, () => runOperatorPermissions(pool, client, owner, log));
+    }
 
     // Daily prioritization (plan 004, PR 3): code only, no AI.
     await boss.createQueue(PRIORITIZE_QUEUE, { policy: 'singleton', expireInSeconds: PRIORITIZE_EXPIRE_SECONDS });

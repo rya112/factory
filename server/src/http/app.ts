@@ -10,21 +10,27 @@ import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Config } from '../config/config.ts';
 import type { Pool } from '../db/pool.ts';
-import type { GitHubWebhookConfig } from '../github/config.ts';
+import type { GitHubLoginConfig, GitHubWebhookConfig } from '../github/config.ts';
+import { GitHubUserAuth, type UserAuthOptions } from '../github/user-auth.ts';
 import { loggerOptions } from '../log/redaction.ts';
+import { type AuthOptions, registerAuth, sessionAuthenticator } from './auth/routes.ts';
 import { registerGitHubWebhook } from './routes/github-webhook.ts';
 import { registerHealth } from './routes/health.ts';
 import { inlineScripts, registerSecurityHeaders, scriptHash } from './security/headers.ts';
 import { registerRequestGuard, SIGNED_WEBHOOK_PATH } from './security/request-guard.ts';
 
 /** "METHOD url" of every route allowed to set config.public. HEAD mirrors of GET are implied. */
-export const PUBLIC_ROUTES = new Set(['GET /healthz', 'GET /*', `POST ${SIGNED_WEBHOOK_PATH}`]);
+export const PUBLIC_ROUTES = new Set(['GET /healthz', 'GET /*', `POST ${SIGNED_WEBHOOK_PATH}`, 'GET /auth/login', 'GET /auth/callback']);
 
 export interface BuildOptions {
   config: Config;
   pool: Pool;
   /** GitHub webhook secret; undefined = the webhook route is not registered (plan 003, RQ-11). */
   githubWebhook?: GitHubWebhookConfig | undefined;
+  /** Login through the GitHub App (plan 006); undefined = nobody can log in, every private route is 401. */
+  githubLogin?: GitHubLoginConfig | undefined;
+  /** Tests only: fake github.com and API for the login. */
+  userAuth?: UserAuthOptions;
   /** Overrides the logger (tests capture log lines through a stream). */
   logger?: FastifyServerOptions['logger'];
 }
@@ -66,11 +72,22 @@ export async function buildApp(opts: BuildOptions): Promise<BuiltApp> {
   const indexHtml = hasWeb ? readFileSync(indexPath, 'utf8') : '';
   const hashes = inlineScripts(indexHtml).map(scriptHash);
 
-  registerRequestGuard(app, { allowedHosts: config.allowedHosts, allowedOrigins: config.allowedOrigins });
+  const auth: AuthOptions = {
+    pool,
+    owner: config.owner,
+    login: opts.githubLogin,
+    userAuth: opts.githubLogin ? new GitHubUserAuth(opts.githubLogin, opts.userAuth) : undefined,
+  };
+  registerRequestGuard(app, {
+    allowedHosts: config.allowedHosts,
+    allowedOrigins: config.allowedOrigins,
+    authenticate: sessionAuthenticator(auth),
+  });
   registerSecurityHeaders(app, hashes);
   // After the guard: refused requests never consume the budget. In-memory store (single instance).
   await app.register(fastifyRateLimit, { global: true, max: RATE_LIMIT_PER_MINUTE, timeWindow: '1 minute' });
   registerHealth(app, pool);
+  registerAuth(app, auth);
   if (opts.githubWebhook) await registerGitHubWebhook(app, pool, opts.githubWebhook);
 
   // Unknown API paths are private like everything else (401 before 404).

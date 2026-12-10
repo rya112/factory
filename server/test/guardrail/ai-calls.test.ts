@@ -136,6 +136,14 @@ describe('plan 003: the GitHub API is reached only through server/src/github/', 
     assert.deepEqual(found, []);
   });
 
+  test('plan 006: the login endpoints of GitHub (code exchange) are named only in github/user-auth.ts', () => {
+    const found = serverSources()
+      .filter(({ rel, src }) => !rel.endsWith(`github${sep}user-auth.ts`) && src.includes('login/oauth'))
+      .map(({ rel }) => rel);
+    assert.deepEqual(found, []);
+    assert.ok(readFileSync(join(REPO, 'server/src/github/user-auth.ts'), 'utf8').includes('login/oauth/access_token'));
+  });
+
   test('positive control: the client itself names it', () => {
     assert.ok(readFileSync(join(REPO, 'server/src/github/client.ts'), 'utf8').includes('api.github.com'));
   });
